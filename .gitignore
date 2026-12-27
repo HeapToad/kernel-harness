@@ -1,0 +1,19 @@
+# Runtime data and local configuration
+data/
+harness.local.json
+*.local.json
+
+# Python bytecode and caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# Temporary/editor/OS junk
+*.swp
+*.swo
+*.tmp
+*~
+.DS_Store
+tests/tmp/

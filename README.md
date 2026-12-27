@@ -1,0 +1,915 @@
+# Direct-kernel QEMU test harness
+
+Reusable, low-cost way to test kernel-module changes across many kernels and
+distributions without downloading or installing full cloud images / VMs.
+
+The harness fetches individual kernel/header packages from supported upstream
+repositories (not full images), builds OpenZFS modules against those headers on
+the host, and boots the kernel with a tiny generated initramfs in QEMU. It
+supports **amd64** and **arm64** as first-class canonical architectures for
+kernel acquisition, module builds and guest boot tests. Debian behavior,
+cached kernels, build labels and custom kernels from earlier versions remain
+usable through legacy aliases.
+
+Supported sources: Debian, Ubuntu, Fedora, AlmaLinux, RockyLinux, and optional
+RHEL proper through an explicitly configured repository. See
+[Supported sources](#supported-sources).
+
+One run needs only:
+
+- the kernel's `vmlinuz` (from the distro kernel image package),
+- extracted headers/kernel-devel for compiling the modules on the host,
+- a tiny generated initramfs (PID 1 test binary + the two `.ko` files).
+
+There is no cloud-init, no apt in a guest, and no persistent disk. An optional
+kernel-independent base rootfs adds busybox `init`, static dropbear SSH, a 9p
+host share, and (on amd64) qemu-guest-agent so tests can be shell scripts
+instead of new C programs. Serial-only `test` remains lean and unchanged in
+behavior.
+
+## Repository layout and files
+
+`~/workspace/vm/kernel-harness/` is the standalone git repository root. It
+contains the real CLI source (not a symlink), `README.md`, `LICENSE`
+(GPL-2.0-or-later), `.gitignore`, and an optional ignored local config
+`harness.local.json`. Runtime state lives under `data/` and is gitignored.
+The harness source and documentation are licensed GPL-2.0-or-later; see
+`LICENSE` for the full text.
+
+| Path | Purpose |
+|---|---|
+| `<repo>/kernel-harness.py` | Fetch/list/prune/build/test/shell/run/userland/qga/stop CLI |
+| `<repo>/data/` | Default data directory (override with `--data-dir` or `KERNEL_HARNESS_DIR`) |
+| `<repo>/harness.local.json` | Optional ignored local config, e.g. `{"test_payload": "/abs/path/init.c", "source_repo": "/path/to/zfs"}` |
+| external test payload (`init.c`) | OpenZFS-specific affinity payload kept outside the repo (in the OpenZFS tree at `.meta/workflow/kernel-harness/init.c`); compiled as `/test/hb-affinity` |
+
+The test payload is resolved in this priority order: `--test-payload PATH`
+(`test`, `run`, `shell`), `KERNEL_HARNESS_TEST_PAYLOAD`, the `test_payload` key
+in `<repo>/harness.local.json`, otherwise a clear error explains how to provide
+it. The compiled helper is cached per arch under `cache/` (amd64) or
+`cache/arm64/` together with an `init.stamp` recording the payload path/content
+digest; changing either recompiles the helper. Keeping OpenZFS-specific test
+code external lets the harness core remain generic. The optional `source_repo`
+local-config key selects the OpenZFS tree when the current directory is not an
+OpenZFS checkout (for example, when running from the harness repository root).
+
+The data directory contains:
+
+```text
+cache/
+  index/<distro>/<release>/<arch>/<stream>.json   normalized candidate indexes
+  index/<suite>.json                              legacy Debian amd64 index
+  meta/<distro>/<release>/<arch>/...              raw Release/Packages/repomd/primary/pockets and keys
+  meta/<distro>/series.json|releases.json|bodhi.json  discovery caches
+  pkgs/<distro>/<release>/<arch>/<filename>       package cache (transient; kept with --keep-debs)
+  tmp/                                            atomic staging (cleaned on failure)
+  locks/                                          fcntl.flock lock files
+  boot-images/<safe>.img + .json                  derived normalized arm64 boot images + metadata
+  tool-libs/<distro>-<arch>-<libc>-<version>/     newer libc for packaged host build tools
+  rootfs/, rootfs.stamp, init, init.stamp         amd64 base rootfs + compiled payload cache/stamp
+  busybox/busybox, dropbear/, qga/root/, ssh/     amd64 guest helpers and harness SSH key
+  arm64/rootfs, arm64/rootfs.stamp, arm64/init    arm64 base rootfs + stamp
+  arm64/busybox/busybox, arm64/dropbear/          arm64 guest helpers (no QGA)
+  debs/<suite>/                                   legacy Debian helper deb cache
+kernels/<id>/
+  root/                                           extracted package payload
+  vmlinuz -> ...                                  kernel image (or link to in-root path)
+  manifest.json                                   normalized manifest (schema 2; legacy schemas readable)
+  boot-modules/                                   guest module closure + modules.dep + manifest.json
+build/<id>/<label>/
+  modules/{spl.ko,zfs.ko}                         built modules
+  manifest.json, build.log                        build record and log
+  initramfs*.cpio.gz, initramfs*.stamp            cached test/cmd initramfs
+userland/<label>/{root/,manifest.json,build.log}  exported OpenZFS userland tree (amd64 hosts)
+run/                                              detached-guest state JSON and qga/qmp sockets
+share/                                            fallback 9p host share when no userland export exists
+logs/                                             serial/qemu logs from boots
+```
+
+Existing Debian directories such as `kernels/trixie-6.12.117+deb13` and their
+`build/` trees are **not renamed**. New canonical IDs are added as aliases; see
+[Kernel IDs and legacy aliases](#kernel-ids-and-legacy-aliases).
+
+Cache size is small relative to VM images, but multi-distro/multi-arch kernels
+and packages add up; use `prune` for cache hygiene and see
+[Cleanup / reset](#cleanup--reset) for safe targeted cleanup.
+
+## Requirements on the host
+
+Present on the verification host (Debian 12 bookworm, x86_64, GCC 12.2.0):
+`python3` (stdlib only), `dpkg-deb`, `rpm`, `rpm2cpio`, `cpio`, `xz`, `zstd`,
+`gzip`, `bzip2`, `gpg`, `gpgv`, `pahole`, `objcopy`, `readelf`, `qemu-system-x86_64`
+(with `virtio-9p-pci`, `virtio-serial-pci` and standard virtio devices), `gcc`,
+`make`, `patch`, `flex`, `bison`, `bc`, `ssh`/`ssh-keygen`.
+
+The harness never invokes sudo or package managers, never loads modules on the
+host, and never creates host pools. Install host prerequisites manually; all
+module loading and boot tests happen inside QEMU guests. Missing required
+tools fail with exact command/package prerequisites. Arm64 guest rootfs helpers
+are cross-built; `crypt()` is probed with the selected compiler and, when
+absent from the cross sysroot, static dropbear is built with password
+authentication disabled (guest root login is key-only).
+
+| Purpose | Required tools | Notes |
+|---|---|---|
+| Debian/Ubuntu fetch | `python3`, `dpkg-deb`, `xz` | Host `zstd` only for `.zst` metadata (not needed for apt indexes) |
+| Fedora/AlmaLinux/RockyLinux/RHEL fetch | `python3`, `rpm`, `rpm2cpio`, `cpio`, `zstd`, `xz`, `gzip` | Fedora primary metadata is `.xml.zst`; host `zstd` is required and reported if missing |
+| Module builds (amd64) | `gcc`, `make`, `patch`, `flex`, `bison`, `bc`, `objcopy` | Packaged distro kbuild tools may need a newer `libc6`/`glibc`; the harness downloads it per distro into `cache/tool-libs/` |
+| Module builds (arm64) | `aarch64-linux-gnu-gcc`, `aarch64-linux-gnu-as`, `-ld`, `-ar`, `-objcopy`, `-objdump`, `-nm`, `-strip`, `-readelf` | Installed on the verification host: `gcc-aarch64-linux-gnu` 4:12.2.0-3, `gcc-12-aarch64-linux-gnu` 12.2.0-14cross1, `binutils-aarch64-linux-gnu` 2.40-2, `libc6-dev-arm64-cross` 2.36-8cross1, `libgcc-12-dev-arm64-cross` 12.2.0-14cross1, `linux-libc-dev-arm64-cross` 6.1.4-1cross1. The cross sysroot lacks `libcrypt`; static guest dropbear is then built key-only (see rootfs notes) |
+| Guest boot (amd64) | `qemu-system-x86_64` | `-accel kvm -cpu host`, `ttyS0` |
+| Guest boot (arm64) | `qemu-system-aarch64` | Installed on the verification host via Debian 12 `qemu-system-arm` 1:7.2+dfsg-7+deb12u18+b3 (`qemu-system-aarch64` QEMU 7.2.22), plus `qemu-efi-aarch64` 2022.11-6+deb12u2 / `qemu-efi-arm`; `-machine virt`, `-cpu max`, TCG on x86_64 hosts, `ttyAMA0` |
+| Optional userland export (amd64 only) | `gcc`, `make`, `autoconf`, `automake`, `libtool` (`libtoolize`), `uuid-dev`, `zlib1g-dev`, `libblkid-dev`, `libudev-dev`, `libssl-dev`, `libtirpc-dev`, `libaio-dev`, `libelf-dev`, `ssh-keygen` | The harness checks these and reports exact missing package names; it does not substitute distro `zfsutils-linux` binaries |
+| GPG verification (best effort) | `gpg`, `gpgv`, distro keyring/key | Checksums are mandatory; GPG is recorded truthfully as verified/unverified/unavailable and never blocks default fetch |
+
+Environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `KERNEL_HARNESS_DIR` | Default data directory (same as `--data-dir`; default `<repo>/data`) |
+| `KERNEL_HARNESS_TEST_PAYLOAD` | External test payload source path (overridden by `--test-payload`) |
+| `KERNEL_HARNESS_LOCK_TIMEOUT` | Lock wait timeout in seconds (default `600`) |
+| `KERNEL_CC`, `KERNEL_LD` | Override host compiler/linker for native amd64 builds |
+| `KBUILD_BUILD_USER`, `KBUILD_BUILD_HOST`, `KBUILD_BUILD_TIMESTAMP` | Override deterministic kbuild defaults (`kernel-harness`, `kernel-harness`, `Thu Jan  1 00:00:00 UTC 1970`) |
+| `UBUNTU_ARCHIVE_KEYRING` | Ubuntu archive keyring for optional `gpgv` Release verification |
+| `RHEL_REPO_URL`, `RHEL_REPOS` | Configure RHEL repository (see [RHEL proper](#rhel-proper-optional)) |
+| `RHEL_USER`, `RHEL_PASSWORD` | Optional HTTP Basic credentials for RHEL repos |
+| `ALMALINUX_GPG_KEYRING`, `ROCKY_GPG_KEYRING`, `RHEL_GPG_KEYRING`, `RHEL_GPG_KEY_URL` | Optional GPG keyring/key URL overrides |
+
+## Supported sources
+
+| Distro | Releases | Streams | Canonical arches | Discovery / repositories | Kernel packages | Notes |
+|---|---|---|---|---|---|---|
+| Debian | `trixie`, `trixie-backports`, `forky`, `sid`, `experimental`, `bookworm`, `bullseye` (archive); `bookworm-backports`/`bullseye-backports` usable via `--suite` | `default` (release suites), `backports` (`*-backports`) | `amd64`, `arm64` | `https://deb.debian.org/debian` and `https://archive.debian.org/debian`; `dists/<suite>/main/binary-<arch>/Packages.xz`; `InRelease`/`Release` | `linux-image-*` (old style) or split `linux-binary-*`/`linux-base-*`/`linux-modules-*` plus `linux-headers-*` arch/common, `linux-kbuild-*`, `linux-compiler-*` | Old and split packaging both resolved from index metadata; excludes `cloud`, `rt`, `dbg`, `unsigned`, arm64 `-16k` |
+| Ubuntu | Non-EOL series from Launchpad (`Active Development`, `Current Stable Release`, `Supported`); numeric (`24.04`) or codename (`noble`) accepted; `--release` override | `ga`, `hwe`, `backports` (only when published) | `amd64`, `arm64` | amd64: `https://archive.ubuntu.com/ubuntu`; arm64: `https://ports.ubuntu.com/ubuntu-ports`; pockets `<series>`, `-updates`, `-security`, `-backports` | Meta `linux-image-generic` (GA) / `linux-image-generic-hwe-<numeric-series>` (HWE) resolved to concrete `linux-image-<rel>-generic` or `linux-image-unsigned-<rel>-generic`, headers arch/common (`linux-headers-*` / `linux-hwe-<minor>-headers-*`), `linux-modules-*`, `linux-modules-extra-*` metadata when present, `linux-base` | Generic flavor only; `-64k`, `-edge`, non-generic flavors, `linux-main-modules-*` excluded; SHA512-only metadata accepted for development series (stonking/tenacious); `trusty` uses `Release` + `Packages.gz`; exact-series HWE required; backports currently publish no kernel packages and report `unpublished` |
+| Fedora | Currently supported numeric releases from Bodhi (verified F44/F45), fallback directory listing; `--release` override | `default` (GA + updates) | `amd64`, `arm64` (repo `x86_64`/`aarch64`) | `https://dl.fedoraproject.org/pub/fedora/linux/releases/<rel>/Everything/<repo_arch>/os` and `.../updates/<rel>/Everything/<repo_arch>` (no `/os`); repomd -> primary `.xml.zst`/`.gz`/`.xz` | `kernel-core`, `kernel-devel`, `kernel-devel-matched` (when present), `kernel-headers` (independent EVR, newest selected independent of core), module packages `kernel-modules-core`/`kernel-modules`/`kernel-modules-extra` metadata-only on demand | `updates-testing`, rawhide, debug, UKI, realtime excluded; exact-EVR devel/modules; RPM ghost `/boot/*` entries are not payload; arm64 ships DTBs |
+| AlmaLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream) | `amd64`, `arm64` | `https://repo.almalinux.org/almalinux/<major>/{BaseOS,AppStream}/<repo_arch>/os`; repomd -> primary `.xml.gz` | `kernel-core`, `kernel-devel`, `kernel-devel-matched` when present, `kernel-headers`, module packages metadata-only | Major 8: modules inside `kernel-core`, no `kernel-modules-core`; majors 9/10: split `kernel-modules-core` + `kernel-modules` + on-demand `kernel-modules-extra`; exact EVR matching; repomd signatures verified live with downloaded repo keys |
+| RockyLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream) | `amd64`, `arm64` | `https://dl.rockylinux.org/pub/rocky/<major>/{BaseOS,AppStream}/<repo_arch>/os` | Same RPM family and per-major variants as AlmaLinux | repomd signatures verified live |
+| RHEL proper | Explicit major (e.g. `9`) | `default` | `amd64`, `arm64` | Only via `RHEL_REPO_URL` or `RHEL_REPOS`; `file://` allowed; optional HTTP Basic auth | Same RPM family as AlmaLinux/RockyLinux (major variants handled) | Subscription-gated without config; no live access used; validated with local `file://` repo fixture |
+
+Explicitly **unsupported / out of scope**:
+
+- Debian/Ubuntu edge or non-generic flavors (`cloud`, `rt`, `dbg`, `unsigned`-only,
+  `lowlatency`, `aws`, `azure`, `gcp`, `oem`, `gke`, `ibm`, `oracle`, `nvidia`,
+  `intel`, `-64k`, `-edge`, arm64 `-16k`), and architectures other than
+  `amd64`/`arm64`.
+- Fedora `updates-testing`, rawhide, EPEL, debug/realtime/UKI kernels, and
+  non-x86_64/aarch64 arches by default.
+- RHEL without a configured repository; RHEL minor/EUS selection beyond what
+  the configured repository exposes.
+- Distro-specific guest userland exports; arm64 OpenZFS userland export is
+  deferred (kernel acquisition/build/test and a minimal arm64 boot rootfs are
+  in scope).
+- Building/loading host modules and creating host pools; no sudo.
+
+### Ubuntu details
+
+- Launchpad series discovery is cached at `cache/meta/ubuntu/series.json`
+  (24 h TTL); obsolete series require explicit `--release` and warn.
+- Pockets are aggregated with Debian version ordering; equal versions merge
+  pocket origins. Release pocket is required; backports candidates are only
+  those present in `<series>-backports`.
+- Meta packages are resolved through dependency alternatives (`signed | unsigned`);
+  concrete headers/common headers are resolved dynamically (for example
+  `linux-headers-<rel>` or `linux-hwe-<minor>-headers-<rel>`).
+- `linux-modules-*` and `linux-modules-extra-*` are recorded as metadata
+  package records; payloads are downloaded on demand when boot-module closure
+  needs them. `System.map` (shipped by the modules package) is not extracted
+  during normal fetch; its absence is recorded and build does not require it.
+- `stonking`/`tenacious` currently publish only SHA512 metadata; the harness
+  verifies SHA512, stores the metadata hash type, and always computes/stores
+  SHA256 of downloaded bytes. No repo SHA256 is claimed.
+
+### RHEL proper (optional)
+
+`RHEL_REPOS` accepts a comma/whitespace-separated or JSON list of complete
+repository base URLs (each containing `repodata/repomd.xml`). `RHEL_REPO_URL`
+accepts a base URL with layout
+`<base>/<major>/{BaseOS,AppStream}/<arch>/os`; a base containing tokens such as
+`{repo}`, `{major}`, `{arch}`/`{repo_arch}` is rendered per repository
+(`{repo}`/`{repo_kind}` -> `BaseOS`/`AppStream`). `file://` mirrors are
+supported. `RHEL_USER`/`RHEL_PASSWORD` add HTTP Basic authentication; embedded
+URL credentials are rejected without echoing them; `RHEL_REPO_URL` and
+`RHEL_REPOS` together are an error; a password without a user is an error.
+Credentials are never printed, placed in manifest URLs or logged.
+
+Without configuration, explicit `--distro rhel` `list`/`fetch` fails with a
+subscription-gated message naming `RHEL_REPO_URL`, `RHEL_REPOS`, `RHEL_USER`,
+`RHEL_PASSWORD`, and suggesting `almalinux`/`rocky`. Default `list` skips
+unconfigured `rhel` with a warning. For `RHEL_REPOS`, an unambiguous major in
+the repository URL allows release inference; otherwise pass `--release <major>`
+or `--id`.
+
+## Kernel IDs and legacy aliases
+
+Canonical identity is `(distro, release, stream, arch)` and canonical kernel IDs
+are:
+
+```text
+<distro>-<release>-<stream>-<arch>-<version_token>
+```
+
+- `distro`: `debian`, `ubuntu`, `fedora`, `almalinux`, `rocky`, `rhel`.
+- `release`: Debian suite base (`bookworm`, `trixie`, `bullseye`, `forky`, `sid`,
+  `experimental`); Ubuntu numeric series (`22.04`, `24.04`, ...); Fedora numeric
+  release (`44`, ...); RHEL-family major (`8`, `9`, `10`).
+- `stream`: Debian `default`/`backports`; Ubuntu `ga`/`hwe`/`backports`;
+  Fedora/RHEL-family `default`.
+- `arch`: `amd64` or `arm64` (input aliases `x86_64`/`x86-64`/`x64` and
+  `aarch64` are accepted).
+- `version_token`: Debian suffix (`6.12.117+deb13`), Ubuntu kernel
+  release/flavor (`6.8.0-163-generic`), Fedora/RHEL-family kernel release with
+  repo arch (`7.3.11-200.fc44.x86_64`, `5.14.0-741.38.1.el9_9.x86_64`).
+
+Examples:
+
+```text
+debian-trixie-default-amd64-6.12.117+deb13
+debian-trixie-backports-amd64-7.3.8+deb13
+debian-trixie-default-arm64-6.12.117+deb13
+ubuntu-24.04-ga-amd64-6.8.0-163-generic
+ubuntu-24.04-hwe-amd64-7.0.0-56-generic
+ubuntu-22.04-hwe-arm64-6.8.0-163-generic
+fedora-44-default-amd64-7.3.11-200.fc44.x86_64
+fedora-45-default-arm64-7.3.11-300.fc45.aarch64
+almalinux-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64
+rocky-8-default-arm64-4.18.0-553.201.1.el8_10.aarch64
+rhel-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64
+```
+
+Legacy compatibility:
+
+- Old Debian cached IDs and canonical aliases: `bookworm-6.1.0-50`,
+  `trixie-6.12.117+deb13`, `trixie-backports-7.3.4+deb13`, `experimental-7.4`,
+  etc. The old `<suite>-<suffix>` ID remains accepted everywhere a kernel ID is
+  accepted (`fetch --id`, `build`, `test`, `run`, `shell`, `qga`, `stop`,
+  `prune` filters via manifest).
+- Custom kernels (`custom-*`, suite `custom`) have no distro metadata; they
+  normalize as custom identities, keep their original paths/ID, and are never
+  auto-pruned by distro refresh/prune logic. They remain buildable and bootable.
+- Existing physical directories and build/log/userland directories are never
+  renamed or recreated by alias resolution. Manifest loading normalizes legacy
+  manifests in memory (`distro=debian`, `arch=amd64`, inferred release/stream,
+  `canonical_id`, `legacy_ids`) without rewriting files (a legacy absolute
+  data-root path recorded before consolidation is rebased to the active data
+  directory on load).
+- Exact physical directory names take precedence; an ambiguous alias fails with
+  an explicit error listing matches. Building/testing a canonical ID finds
+  existing `build/<legacy-id>/<label>/` trees.
+- When a newer version is fetched for an identity that has an older extraction
+  (including a legacy Debian directory), the new canonical directory is
+  installed and the older extraction directory for the same identity is removed
+  after success; its `build/`, `logs/`, `userland/` and custom kernels are
+  preserved.
+
+## CLI
+
+Set `K=~/workspace/vm/kernel-harness/kernel-harness.py` in the examples.
+
+### List and fetch
+
+```sh
+# Show available kernels (24h index caches are reused unless --refresh)
+$K list --suite trixie --suite trixie-backports --arch amd64
+$K list --distro ubuntu --release 24.04 --arch amd64
+$K list --distro fedora --release 44 --arch amd64 --grep '7\.3\.11'
+$K list --distro almalinux --release 9 --arch amd64
+$K list --distro rocky --release 8 --arch arm64
+$K list --distro ubuntu --release noble --stream hwe --arch amd64 --refresh
+
+# Fetch the newest kernel for an identity (filters are repeatable; arch default amd64)
+$K fetch --distro debian --release trixie --arch amd64
+$K fetch --distro ubuntu --release 24.04 --stream ga --arch amd64 --latest
+$K fetch --distro ubuntu --release noble --stream hwe --arch amd64
+$K fetch --distro fedora --release 44 --arch amd64
+$K fetch --distro almalinux --release 9 --arch amd64
+$K fetch --distro rocky --release 9 --arch amd64
+
+# Legacy Debian compatibility
+$K fetch --suite experimental --latest
+$K fetch --suite trixie --arch amd64 --latest
+
+# Pin an exact canonical or legacy ID (offline reuse when already extracted)
+$K fetch --id bookworm-6.1.0-50
+$K fetch --id debian-trixie-default-amd64-6.12.117+deb13
+$K fetch --id ubuntu-24.04-ga-arm64-6.8.0-163-generic
+
+# Re-verify/re-extract atomically; refresh metadata; retain package files
+$K fetch --id debian-trixie-default-amd64-6.12.117+deb13 --force
+$K fetch --distro fedora --release 44 --arch amd64 --refresh
+$K fetch --distro ubuntu --release 24.04 --stream ga --arch amd64 --keep-debs
+```
+
+`list` columns are `ID`, `LEGACY`, `VERSION`, `ARCH`, `DISTRO`, `RELEASE`,
+`STREAM`, `IMAGE`, `SIZE`. Debian lists available suffixes (canonical IDs plus
+legacy aliases); Ubuntu lists newest per stream; Fedora/RHEL-family indexes
+retain all kernel versions so historical versions can be listed and pinned with
+`--id` (output can be long for large RPM repositories). Filters: `--distro`,
+`--release` (numeric/codename aliases for Ubuntu), `--stream`, `--arch`,
+`--suite` (Debian compatibility), `--grep` (regex over ID/fields).
+
+`fetch` resolves the newest published candidate for the selected identity, or
+pins an exact `--id`; `--latest` and `--name` remain accepted for compatibility.
+Without a resolvable target it fails with an actionable error. Only kernel image,
+headers/common headers/kbuild/devel, and small base/meta packages are downloaded
+for a fetch (module packages are metadata-only until boot closure needs them).
+Size examples observed: Debian trixie amd64 119 MiB; Ubuntu GA amd64 31 MiB;
+Fedora 44 amd64 81 MiB; AlmaLinux 9 amd64 38 MiB; RockyLinux 9 amd64 38 MiB.
+
+### Build modules for a kernel
+
+The harness exports the requested git revision, optionally applies the tracked
+working-tree diff, runs `autogen.sh`, `configure --with-config=kernel
+--enable-linux-experimental`, and `make`, then keeps only `spl.ko` and `zfs.ko`.
+
+```sh
+# Patched working tree (tracked changes only)
+$K build debian-trixie-default-amd64-6.12.117+deb13 --label patched --worktree-diff
+
+# Baseline at upstream ref
+$K build ubuntu-24.04-ga-amd64-6.8.0-163-generic --label base --ref openzfs/master
+
+# Specific branch/ref with faster no-debug build
+$K build fedora-44-default-amd64-7.3.11-200.fc44.x86_64 \
+  --label phase8 --ref cpu-isolation --no-debug --jobs 6
+
+# Legacy/custom IDs work unchanged
+$K build trixie-6.12.117+deb13 --label patched
+$K build custom-7.4-rc6-rcu --label patched
+```
+
+Build behavior and options:
+
+- Run from an OpenZFS checkout, pass `--src /path/to/zfs`, or set
+  `"source_repo"` in `harness.local.json` (used when the current directory is
+  not an OpenZFS tree, e.g. from the harness repo root); `--ref` selects the
+  commit (default `HEAD`); `--worktree-diff` applies tracked `git diff` on top.
+- Labels are free-form (`base`, `patched`, `rev2`, ...). Builds are cached; a
+  matching existing build prints `cached build: .../modules`. Use `--force` to
+  rebuild after changing source/ref.
+- `--no-debug` omits `--enable-debug`; default matches acceptance testing
+  (debug). `--jobs N` controls make parallelism. `--keep-build` keeps the
+  temporary source tree.
+- Builds consume manifest paths (`vmlinuz`, `linux_src`, `linux_obj`, config,
+  `Module.symvers`, etc.) rather than Debian-specific layout. It copies or
+  decompresses `.config` into `linux_obj/.config` when needed, copies generated
+  kbuild files/symvers when needed, decompresses `symvers.xz/.gz/.zst`,
+  repairs `build`/`source` module links, and reports missing/incomplete inputs.
+- Built `spl.ko`/`zfs.ko` ELF architecture is checked against the kernel arch;
+  modules are staged and installed atomically so a failed rebuild preserves the
+  previous `modules/` and manifest.
+- Arm64 builds require the `aarch64-linux-gnu-*` cross toolchain (exact missing
+  list and Debian/Ubuntu package names are reported before touching the kernel).
+  Cross builds use `ARCH=arm64`, `CROSS_COMPILE=aarch64-linux-gnu-`; target-arch
+  prebuilt kbuild tools are never executed and are rebuilt on the host when
+  sources exist, otherwise a precise package-gap error is reported (Debian
+  arm64 `linux-kbuild-*` ships prebuilt arm64-only tools without kbuild
+  sources, so Debian arm64 module cross-build reports this package gap).
+- `sanitize_cc_flags()` also clears the dependent
+  `CONFIG_CC_HAS_SANE_FUNCTION_ALIGNMENT` when it clears
+  `CONFIG_CC_HAS_MIN_FUNCTION_ALIGNMENT` for a non-Clang compiler lacking
+  `-fmin-function-alignment`. This keeps `__cold` suppressed so GCC does not
+  place cold functions in a 4-byte-aligned `.text.unlikely`; otherwise arm64
+  `-fpatchable-function-entry=4,2` ftrace sites become misaligned and newer
+  kernels with `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` (for example Fedora 7.3)
+  reject module load with an ftrace patching BUG.
+- `KERNEL_CC`/`KERNEL_LD` override the native compiler/linker; `KBUILD_BUILD_*`
+  defaults are deterministic and can be overridden from the environment.
+- `build/<id>/<label>/manifest.json` records kernel identity/arch, ref/repo,
+  debug flag, toolchain/compiler/binutils, `toolchain_env`, `kbuild_env`,
+  `sanitized_config`, `tool_runtime`, `host_tools`, `btf`, `objtool`,
+  `build_inputs`, artifact hashes and timestamps.
+
+### Prune
+
+```sh
+# Report only; filters are repeatable
+$K prune --dry-run
+$K prune --distro rhel --release 9 --arch amd64 --dry-run
+$K prune --stale-age 3600
+$K prune --distro debian --stream backports
+```
+
+`prune` removes:
+
+- stale `cache/tmp` entries and `.part`/atomic temporary files older than
+  `--stale-age` seconds (default `21600` = 6 h), skipping entries whose encoded
+  PID is still alive;
+- expired or corrupt normalized index files, and expired/corrupt raw metadata
+  and discovery caches under `cache/index`/`cache/meta`;
+- older or duplicate extracted kernels for the same identity (keeping the
+  newest by distro version ordering and preferring canonical directories for
+  equal versions).
+
+It **never** removes the sole current extraction for an identity, custom
+kernels, or `build/`, `logs/`, `userland/` trees. It reports every removal,
+supports `--dry-run`, and is idempotent (`prune: nothing to remove`). Optional
+removal of unpublished identities is not implemented.
+
+### Guest modes: test, run, shell, qga, stop
+
+```sh
+# Serial shell attached to the current terminal (default)
+$K shell debian-trixie-default-amd64-6.12.117+deb13 --label patched
+
+# Detached guest with SSH key-only root login and auto-selected loopback port
+$K shell ubuntu-24.04-ga-amd64-6.8.0-163-generic --label patched --detach --timeout 90
+# prints the exact ssh command, serial log, qga socket, and stop command
+SSH="ssh -i ~/workspace/vm/kernel-harness/data/cache/ssh/id_ed25519 -p PORT \
+  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1"
+$SSH 'uname -r; echo hi > /mnt/host/from-guest'
+
+# Run a command/script in the guest, capture output, propagate rc, poweroff
+$K run fedora-44-default-amd64-7.3.11-200.fc44.x86_64 --label phase8 \
+  --cmd 'uname -r; echo HB_RUN_OK'
+$K run almalinux-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64 --label phase8 \
+  --cmd 'uname -r; echo HB_RUN_OK'    # 9p unavailable warning; embedded cmd works
+
+# Drive the guest agent QMP socket of a running detached guest (amd64)
+$K qga ubuntu-24.04-ga-amd64-6.8.0-163-generic exec --cmd 'uname -r; id'
+$K qga ubuntu-24.04-ga-amd64-6.8.0-163-generic put ./local.txt /tmp/remote.txt
+$K qga ubuntu-24.04-ga-amd64-6.8.0-163-generic get /tmp/remote.txt ./fetched.txt
+
+# Quit and clean sockets/state
+$K stop ubuntu-24.04-ga-amd64-6.8.0-163-generic
+```
+
+Shared `test`/`run`/`shell` options: `--label`, `--cpus` (default 4), `--memory`
+(default 1024 MB), `--timeout`, `--guest-module` (repeatable), `--loglevel`
+(default 3), `--append` (repeatable), `--numa N`. `test` adds `--bind 0|1`,
+`--mode isolcpus|nohz_full|none`, `--isolate`, `--expect pass|fail`. `run`/`shell`
+add `--userland`/`--share`; `run` requires `--cmd`; `shell` adds `--detach` and
+`--ssh-port`. Per-arch timeout defaults: amd64 test/run/shell 60/120/60 s; arm64
+TCG 300/480/300 s.
+
+`test` builds a gzipped newc initramfs containing the base rootfs, the static
+`/test/hb-affinity` compiled from the external test payload, and the two
+modules, boots the kernel directly with QEMU and checks every new ZFS/SPL
+kthread's `Cpus_allowed_list` from `/proc/<pid>/status`. It prints the kernel
+release, per-mask thread counts, `HB_RESULT PASS|FAIL`, and the log path in
+`logs/`. A test run reuses existing build caches and boot-module caches where
+applicable.
+
+`--test-payload PATH` selects the external payload source (also accepted by
+`run` and `shell`, since they build the base rootfs). Without the flag, the
+`KERNEL_HARNESS_TEST_PAYLOAD` env var is used, then `test_payload` in
+`harness.local.json`; otherwise the command fails with instructions. The
+compiled helper is cached with an `init.stamp` digest of the payload path and
+content, so changing the payload recompiles it.
+
+`run` boots in `cmd` mode: it loads guest virtio/9p modules, configures
+networking, attempts to mount the 9p share, executes the command/script (the
+script is embedded in the initramfs, so `run` still works when 9p is missing),
+prints output, propagates the guest rc and powers off. `shell` boots in `shell`
+mode and provides serial root shell or SSH; on RHEL-family kernels without 9p
+modules, SSH and the guest agent still work while `/mnt/host` is unavailable.
+
+Guest base rootfs (per arch) contains:
+
+- static busybox `init` as PID 1 reading `/etc/inittab` and `/etc/init.d/rcS`,
+  with busybox applets, `/etc/passwd`, `group`, `shells`, `profile`, and cpio
+  device nodes (`/dev/console`, `/dev/null`, `/dev/ptmx`, plus `/dev/ttyS0` on
+  amd64 or `/dev/ttyAMA0` on arm64);
+- static dropbear (built from upstream tarball with `--enable-static
+  --disable-zlib`; host keys generated per boot with `-R`, key-only root login
+  via `/root/.ssh/authorized_keys`). When the compiler cannot link `crypt()`
+  (the installed arm64 cross sysroot lacks `libcrypt`), `localoptions.h` sets
+  `DROPBEAR_SVR_PASSWORD_AUTH 0`, and arm64 rcS omits the password-only
+  `-s -g` dropbear options; amd64 rcS/rootfs behavior is unchanged),
+- qemu-guest-agent extracted from Debian `qemu-guest-agent` with its `ldd`
+  closure (amd64 only; arm64 QGA is deferred and reported unavailable);
+- `/init` -> busybox; `/mnt/host` mountpoint; `/test/hb-affinity` from the
+external test payload (`init.c`); `/etc/zfs` and `/var/run/zfs`.
+
+Kernel cmdline `hb_mode=` selects behavior in `/etc/init.d/rcS`: `test` runs
+`/test/run.sh` (default `exec /test/hb-affinity`) then powers off; `cmd` loads
+virtio/9p modules, configures networking, mounts 9p, runs `/test/cmd.sh`, then
+powers off; `shell` does the same plus SSH/guest agent and respawns `/bin/sh -l`
+on the arch console (`ttyS0`/`ttyAMA0`).
+
+The external test payload (`init.c`, compiled as `/test/hb-affinity`) snapshots
+`/proc` before loading
+`/test/spl.ko` and `/test/zfs.ko`, loads them, then checks new `PPid == 2`
+threads (ignoring `kworker/` noise) against the expected mask passed on the
+kernel command line:
+
+- `hb_bind=0|1` sets `spl_taskq_thread_bind`
+- `hb_expect=0-1` is the housekeeping CPU set
+- `hb_check=exact|subset` (`exact` for bind=0, `subset` for bind=1)
+
+QEMU/networking details:
+
+- amd64: `qemu-system-x86_64 -accel kvm -cpu host`, console `ttyS0`.
+- arm64: `qemu-system-aarch64 -machine virt -accel tcg` (KVM only on an arm64
+  host with `/dev/kvm`) `-cpu max`, console `ttyAMA0`.
+- Networking: `-netdev user,id=n0,restrict=on[,hostfwd=tcp:127.0.0.1:PORT-:22]`
+  with `virtio-net-pci`; fixed slirp guest IP `10.0.2.15/24`, gateway
+  `10.0.2.2`, `net.ifnames=0`; rcS also discovers the first non-loopback
+  interface dynamically.
+- 9p: `-virtfs local,path=SHARE,mount_tag=host,security_model=none,id=hostshare`
+  mounted at `/mnt/host` in `shell`/`cmd` modes. Default share is
+  `userland/<label>/root` if present, else `<data-dir>/share`; override with
+  `--share DIR` or `--userland LABEL`. When guest modules lack `9p` modules,
+  the `-virtfs` device is omitted, a warning explains the limitation, and
+  `run`/`test`/SSH `shell` continue to work.
+- Guest agent: `virtio-serial-pci` + `virtserialport,name=org.qemu.guest_agent.0`
+  backed by a host Unix socket. rcS maps devtmpfs `/dev/vportXpY` to
+  `/dev/virtio-ports/org.qemu.guest_agent.0` and starts `qemu-ga`. The Python
+  `qga` command speaks QMP `guest-exec`/`guest-exec-status` and
+  `guest-file-open/read/write/close` over that socket. Detached state lives in
+  `run/<kernel>.json`; `stop` sends QMP `quit`, escalates to SIGTERM/SIGKILL if
+  needed, and removes sockets/state. On arm64, `qga` reports an explicit
+  unavailable error when state records `qga_available: false`.
+
+### Per-kernel guest modules
+
+`run` and `shell` pack the dependency closure of `virtio_net`, `virtio_pci`,
+`9p`, `9pnet`, `9pnet_virtio`, `virtio_console` into
+`kernels/<id>/boot-modules/lib/modules/<release>/`; `test` packs modules only
+when `--guest-module` is supplied. Additional modules can be requested with
+repeatable `--guest-module NAME` (for example `--guest-module loop`); their
+dependency closure is resolved and on demand module packages
+(`linux-modules-extra`, `kernel-modules-extra`) are downloaded only if an
+explicitly requested module remains unresolved.
+
+Closure behavior:
+
+- Old-style Debian images and major-8 RHEL-family packages with a local module
+  tree use those local modules.
+- Split Debian/Ubuntu DEB and Fedora/Alma/Rocky/RHEL RPM module packages are
+  selectively extracted (no full disk image) using archive member paths from
+  package metadata; `.ko`, `.ko.xz`, `.ko.gz`, `.ko.zst` are handled.
+- `.modinfo depends=` is read via `objcopy` with a pure-Python ELF section
+  fallback for cross-arch cases; `modules.builtin`/`modules.builtin.modinfo`
+  are parsed; a transitive `modules.dep` is generated for busybox `modprobe`.
+- Built-in or absent modules are warned about and skipped; missing requested
+  modules and archive path traversal are reported clearly.
+- Boot cache manifests record format 3 (arch, kernel, release, sources,
+  source packages, requested/requested_missing modules, modules, dependencies,
+  builtin/missing modules, `9p_available`/`9p_missing`). Existing Debian format-2
+  caches remain reusable for the default module set; cache reuse validates the
+  requested set, arch, kernel, and `modules.dep`.
+- RHEL-family 8/9/10 packages inspected do not ship `9p`/`9pnet`/`9pnet_virtio`;
+  the harness records them missing and warns that `/mnt/host` is unavailable.
+  `test` needs no share, `run` embeds the command in the initramfs, and `shell`
+  remains usable over SSH/QGA.
+
+### ZFS userland build/export
+
+`userland` exports the repo at `--ref` (plus optional `--worktree-diff`), runs
+`autogen.sh`, `configure --with-config=user [--enable-debug]`, `make`, and
+`make install DESTDIR=...` into `userland/<label>/root/` (once per label;
+`--force` rebuilds; `--keep-build` keeps sources). It then captures the `ldd`
+closure of `zpool`, `zfs`, `zdb`, and `zinject` into the exported tree,
+including the host loader at `lib64/ld-linux-x86-64.so.2` and required host libs
+(plus `libgcc_s.so.1`) under `lib/x86_64-linux-gnu/`. Wrapper scripts in `bin/`
+invoke the bundled loader with `--library-path`, and `env.sh` adds
+`$HB_ROOT/bin` to `PATH`. `userland` is **amd64-host-only**; on another host
+arch it fails with an explicit deferral error. Its manifest records `arch` for
+new exports.
+
+```sh
+$K userland patched --worktree-diff
+$K run ubuntu-24.04-ga-amd64-6.8.0-163-generic --label phase8 --userland patched --cmd '
+  uname -r
+  insmod /test/spl.ko spl_taskq_thread_bind=0
+  insmod /test/zfs.ko
+  . /mnt/host/env.sh
+  zpool version
+  truncate -s 128M /tmp/disk.img
+  zpool create -f -m none testpool /tmp/disk.img
+  zpool status testpool
+  zdb -l /tmp/disk.img | head
+  zpool destroy testpool
+  echo ZPOOL_CHECK_OK
+'
+```
+
+No per-kernel duplication is needed: host glibc/libs run on guest kernels 5.10+
+on amd64. `zpool`/`zdb` use the loaded `/dev/zfs`; `/etc/zfs` and `/var/run/zfs`
+exist in the guest rootfs (an absent `/etc/zfs/zpool.cache` only produces a
+harmless warning for some `zdb` invocations). Sharing an amd64 export with an
+arm64 guest is rejected with a clear diagnostic (arm64 userland export is
+deferred); an explicit `--share <dir>` can still be passed.
+
+## Cache, refresh, replacement, prune and locking semantics
+
+- **TTL:** normalized indexes and metadata/discovery caches have a 24-hour TTL.
+  Fresh caches avoid network access for `list`/`fetch`; expired caches refetch.
+  Existing legacy Debian `cache/index/<suite>.json` is read for fresh amd64
+  compatibility and rewritten on legacy refresh; arm64 and other distros use
+  `cache/index/<distro>/<release>/<arch>/<stream>.json`. Corrupt normalized
+  indexes are ignored with a warning and rebuilt.
+- **`--refresh`:** bypasses TTL and forces metadata/index fetch for all sources;
+  per-invocation refresh memoization prevents duplicate fetches within one CLI
+  command. Independent of `--force` and composable.
+- **Reuse:** if the newest candidate matches an extracted kernel for the same
+  identity on kernel release/version, selected package versions and
+  SHA256/SHA512 checksums, required artifacts and module metadata, fetch prints
+  `already fetched: <dir>` and performs no download, extraction or inode change.
+  Explicit `--id` reuse works offline; legacy Debian physical directories and
+  custom kernels participate. Same version with changed package checksums is
+  not falsely reused and triggers replacement.
+- **Atomic replacement:** newer version downloads/verifies packages into temp
+  staging, extracts into a temporary tree on the same filesystem, normalizes and
+  validates all artifacts, writes the manifest, and installs atomically under
+  the per-identity lock. Old same-identity extractions (including legacy Debian
+  IDs and duplicate physical aliases) are moved aside and removed only after
+  successful install; a failed install restores the previous extraction.
+  `build/`, `logs/`, `userland/` and custom kernels are never removed.
+- **Failure safety:** network errors, HTTP 404/5xx, timeouts, checksum
+  mismatches, missing packages, invalid archives/extraction failures, artifact
+  validation failures, manifest write failures and lock timeouts leave the
+  prior extraction/manifest intact, print a `note: previous extraction ... preserved`
+  when applicable, clean staging/`.part` temporary files, and exit nonzero with
+  URL/package/identity context. A checksum-verified package file may remain in
+  `cache/pkgs` after a later extraction failure (not a temp file).
+- **`--force`:** bypasses reuse and re-runs download verification and extraction;
+  cached package bytes are reused only when their checksums still match. Useful
+  for re-extracting after local cache/manual changes. Replaces atomically.
+- **`--keep-debs`:** retains downloaded package files (DEBs/RPMs) in
+  `cache/pkgs/<distro>/<release>/<arch>/`; without it, files are removed after
+  successful extraction.
+- **Legacy alias replacement:** when a newer fetch targets an identity whose
+  existing extraction is a legacy Debian directory, the new canonical directory
+  is installed and the old legacy extraction is deleted after success; existing
+  `build/<legacy-id>/<label>/` and logs/userland remain usable.
+- **`prune`:** see [Prune](#prune); never removes current sole/custom/build/log/
+  userland data; supports filters and dry-run; no unpublished-identity removal.
+- **Locking/concurrency:** `fcntl.flock` exclusive locks under `cache/locks/`
+  protect per-source metadata/index refresh, per-identity fetch/install/prune and
+  per-package cache writes. Wait messages are printed; timeout is configurable
+  via `KERNEL_HARNESS_LOCK_TIMEOUT` (default 600 s) with lock path and duration in
+  errors. Concurrent same-identity fetches serialize (one downloads/extracts,
+  the other reuses); different identities/sources proceed concurrently; readers
+  see either old or new complete kernel directories.
+
+## Manifest schema 2 and artifact layout
+
+New fetched kernels write `kernels/<id>/manifest.json` with `schema: 2` while
+preserving legacy keys (`id`, `suite`, `suffix`, `version`, `vmlinuz`, `root`,
+`linux_src`, `linux_obj`, `packages`, `fixed_files`, `fetched`). New fields
+include:
+
+- **Identity:** `schema`, `id`, `distro`, `release`, `stream`, `arch`,
+  `distro_arch`, `identity`, `canonical_id`, `legacy_ids`.
+- **Kernel:** `version` (package version/EVR), `kernel_release`, `flavor`,
+  `suffix`, `suite` (Debian compatibility), plus distro-specific variants such
+  as Ubuntu signing/series or RHEL-family `package_variant`, `modules_in_core`,
+  `module_compression`, `module_package_roles`.
+- **Source:** repository type/URLs, release/stream, Debian suites or Ubuntu
+  pockets, BaseOS/AppStream/GA+updates names, index/repomd/primary URLs,
+  checksums/open-checksums/sizes/formats/revisions, signature verification
+  status and key metadata, fetch timestamps. Credentials never appear.
+- **Packages:** `name`, `version`/EVR, architecture, `role` (`image`,
+  `headers_common`, `headers_arch`, `kbuild`, `binary`, `base`, `devel`,
+  `devel_matched`, `headers`, `modules*`, etc.), `filename`, `url`,
+  `checksum_type`/`checksum` and/or `sha256`, `size`, `downloaded`, optional RPM
+  signature status. Module packages may be metadata-only with `on_demand`.
+- **Artifacts:** relative paths under `artifacts` (resolved against the manifest
+  directory) for `vmlinuz`, `root`, `linux_src`, `linux_obj`, config,
+  `Module.symvers`, `System.map`, module tree, headers/userspace trees, kbuild
+  scripts, `vmlinux`/BTF when present, plus absolute compatibility fields
+  `vmlinuz`/`root`/`linux_src`/`linux_obj`. `manifest_path()` resolves relative
+  `artifacts` entries first, then legacy absolute keys. Legacy manifests keep
+  working.
+- **Hashes/normalization/timestamps:** artifact SHA256/tree digests (vmlinuz,
+  config, `Module.symvers`, `System.map`, headers/userspace trees), rewritten
+  absolute paths, normalized/created symlinks, fixed file count, notes on
+  missing optional artifacts (for example Debian placeholder `System.map` or
+  Ubuntu `System.map` metadata-only), `fetched_at`/`extracted_at`.
+- **Boot modules:** separate `kernels/<id>/boot-modules/manifest.json` with
+  format 2 (legacy Debian) or format 3 (current: arch, kernel, release, source
+  packages, requested/requested_missing modules, modules, dependencies,
+  builtin/missing modules, `9p_available`/`9p_missing`), alongside
+  `lib/modules/<release>/` and generated `modules.dep`.
+
+## Build and runtime adaptation
+
+### Build inputs and toolchain normalization
+
+- `resolve_build_inputs()` resolves `linux_src`/`linux_obj` from the manifest,
+  requires both trees and Makefiles, a `scripts` kbuild tree with kbuild
+  makefiles, generated `include/config/auto.conf` and
+  `include/generated/autoconf.h`, and a non-empty `Module.symvers`. It copies or
+  decompresses `.config` into `linux_obj/.config` when shipped elsewhere
+  (including `.gz`), copies generated kbuild files/symvers from the source or
+  module tree, decompresses Fedora/RHEL `symvers.xz`/`symvers.gz`/`symvers.zst`
+  fallbacks, and repairs module `build`/`source` links. Debian placeholder
+  `System.map` is accepted and recorded without requiring symbols.
+- `sanitize_cc_flags()` probes and clears compiler features unsupported by the
+  selected compiler: `CONFIG_CC_OPT_*`, function alignment/minimum-alignment
+  configs, asm-goto assume, `COUNTED_BY`/`COUNTED_BY_PTR`,
+  `MULTIDIMENSIONAL_NONSTRING`, `ASM_INLINE`, `NO_PROFILE_FN_ATTR`,
+  `ASM_GOTO_OUTPUT`, auto-var-init and zero-call-used-regs flags, then updates
+  `CONFIG_CC_VERSION_TEXT`, `CONFIG_GCC_VERSION`, `CONFIG_AS_VERSION` and
+  `CONFIG_LD_VERSION` to the actual host toolchain in `.config`,
+  `include/config/auto.conf` and `include/generated/autoconf.h` when present.
+  All changes are recorded in the build manifest.
+- Packaged host build tools needing newer glibc are wrapped with the distro's
+  libc package: Debian/Ubuntu `libc6` DEB, Fedora `glibc` RPM from GA+updates,
+  RHEL-family `glibc` RPM from configured/BaseOS+AppStream repos; cached under
+  `cache/tool-libs/<distro>-<arch>-<libc-name>-<version>` and invoked through
+  the arch loader/library path. Only host-arch tools needing a newer libc are
+  wrapped; wrong-arch tools are not executed.
+- `objtool` handling is arch-aware (`SRCARCH` x86/arm64); wrong-arch ELF or
+  glibc/execution failures disable `CONFIG_OBJTOOL` and
+  `CONFIG_STACK_VALIDATION` without executing the tool, and results are recorded.
+  BTF handling respects `CONFIG_DEBUG_INFO_BTF_MODULES=y`; when host `pahole` is
+  older, only the exact packaged `vmlinux` is hidden as `vmlinux.no-btf`
+  (never `vmlinux.h`), and notes record the reason.
+- Cross-arm64 toolchain selection/preflight uses
+  `aarch64-linux-gnu-{gcc,as,ld,ar,objcopy,objdump,nm,strip,readelf}` and fails
+  with exact missing names and Debian/Ubuntu packages before touching the
+  kernel. `prepare_host_tools()` rebuilds required kbuild host tools from
+  available sources with host gcc (`fixdep`, `bin2c`, `conf`, `modpost`,
+  `mk_elfconfig`, `genksyms`, `kallsyms`, `unifdef`), records ignored
+  non-required target tools, and fails with tool/path/package-gap detail when
+  sources are unavailable (for example Debian arm64 prebuilt-only kbuild
+  packages).
+- The build manifest records normalized inputs, toolchain/toolchain env, kbuild
+  env/defaults, cleared/updated config symbols, tool runtime/wrappers, host-tool
+  rebuilds, BTF/objtool records, artifact hashes and timestamps.
+
+### Arm64 image normalization and QEMU profiles
+
+Arm64 kernels are normalized without modifying the manifest `vmlinuz` or the
+original file. `normalize_arm64_kernel_image_bytes()` detects and handles raw
+ARM64/EFI PE images (ARM64 magic at 0x38), outer gzip/xz/zstd/bzip2
+compression, and EFI `zimg` zboot wrappers (validating offset/size fields and
+reading the compression tag across the header; supports `gzip`, `zstd`,
+`zstd22`, `xzkern`, `lzma`, `bzip2`, raw/none; `lz4`/`lzo` fail clearly).
+`kernel_boot_image()` returns the original vmlinuz for amd64 and raw arm64
+images, or writes a derived `cache/boot-images/<safe>.img` for compressed/zboot
+images, always recording JSON metadata (source/output hashes/sizes, detected
+format, normalization steps, normalized flag). Run/shell state records the boot
+image path/format/metadata path.
+
+QEMU profiles: amd64 uses `qemu-system-x86_64 -accel kvm -cpu host` with
+`ttyS0`; arm64 uses `qemu-system-aarch64 -machine virt -accel tcg` (KVM on an
+arm64 host with `/dev/kvm`) `-cpu max` with `ttyAMA0`. Missing
+`qemu-system-aarch64` fails preflight with package `qemu-system-arm` hint.
+Per-arch default timeouts are 60/120/60 s (amd64 test/run/shell) and 300/480/300 s
+(arm64 TCG). Rootfs/rcS library paths, device nodes and console selection are
+arch-aware (`x86_64-linux-gnu`/`lib64/ld-linux-x86-64.so.2`/`ttyS0` vs
+`aarch64-linux-gnu`/`lib/ld-linux-aarch64.so.1`/`ttyAMA0`); arm64 rootfs
+helpers live under `cache/arm64/` and omit QGA.
+
+## Validation summary and limitations
+
+Validated live on this host (2026-12-25, temp data dirs; real cache snapshot
+unchanged):
+
+- **List/filter/errors:** Debian (offline legacy cache + live), Ubuntu amd64/
+  arm64 GA/HWE, Fedora 44/45 amd64/arm64, AlmaLinux 9/10 amd64/arm64,
+  RockyLinux 8/9/10 amd64/arm64; `--distro`, `--release`, `--stream`, `--arch`,
+  `--suite`, `--grep`, `--refresh`; unknown distro/release, EOL release, absent
+  stream, empty Ubuntu backports, unsupported arch, unsupported Alma major, and
+  unconfigured RHEL subscription-gated errors.
+- **Fetch/reuse/extraction:** Debian trixie amd64/arm64, Ubuntu 24.04 GA
+  amd64/arm64, Fedora 44 amd64/45 arm64, AlmaLinux 9 amd64/10 arm64, RockyLinux
+  9 amd64/8 arm64, and RHEL 9 amd64 via local `file://` fixture; repeated
+  fetches reuse with `already fetched:`; manifests/artifacts/normalized symlinks
+  checked; arm64 boot-module closures and image normalization verified for all
+  five distros.
+- **Builds/boots (amd64):** Debian trixie, Ubuntu 24.04 GA, Fedora 44,
+  AlmaLinux 9, RockyLinux 9 and configured RHEL 9 built `spl.ko`/`zfs.ko`;
+  `test --mode isolcpus --bind 0` PASS for all; minimal `run` checks `rc=0`;
+  Ubuntu userland `zpool create`/`status`/`zdb -l`/`destroy` passed; legacy
+  Debian canonical/legacy alias boot and format-2 boot-module reuse passed;
+  `custom-7.4-rc6-rcu` cached build/test/run passed.
+- **Cache/failure/locking/prune (fixture/temp):** newer-version replacement
+  (RHEL v1->v2) deleted the old extraction and preserved build/log/userland/
+  custom markers; legacy trixie-backports 7.3.4 copy was replaced by 7.3.8 with
+  markers preserved; bad checksum, missing package and invalid RPM extraction
+  failures preserved the old extraction with no `.part`/staging leftovers;
+  `--force` reused checksum-verified package cache; `--refresh` TTL bypass;
+  `--keep-debs` retained packages; `prune` dry-run/filter/duplicate/stale temp/
+  expired index/non-removal/idempotence; lock timeout error and concurrent
+  same-identity fetch serialization.
+- **Arm64 live builds/boots (follow-up after installing arm64 prerequisites):**
+  using temp data dir `/tmp/kernel-harness-arm64-live/data` and
+  `--ref cpu-isolation --no-debug --jobs 4`:
+  - **Ubuntu 24.04 GA arm64** (`6.8.0-163-generic`): cross-built `spl.ko`/
+    `zfs.ko`; `test --mode isolcpus --bind 0 --timeout 420` ->
+    `HB_KERNEL 6.8.0-163-generic`, `HB_RESULT PASS threads=12 bind=0
+    expect=0-1 check=exact`; `run` -> `aarch64`/`6.8.0-163-generic`/
+    `SPL_PRESENT`/`UBUNTU_ARM64_RUN_OK` rc=0; detached `shell` SSH returned
+    `aarch64`/`6.8.0-163-generic`/`id -u 0`/`ARM64_9P_OK`/`ARM64_SSH_OK`,
+    `qga exec` reported the documented arm64-unavailable error (rc=1), and
+    `stop` cleaned state/sockets.
+  - **Fedora 44 arm64** (`7.3.11-200.fc44.aarch64`): initial test booted but
+    module load hit an arm64 ftrace patching BUG; after the function-alignment
+    sanitizer fix rebuilt modules with 0 misaligned `__patchable_function_entries`
+    and `test --mode isolcpus --bind 0 --timeout 420` -> `HB_KERNEL
+    7.3.11-200.fc44.aarch64`, `HB_RESULT PASS threads=12 bind=0 expect=0-1
+    check=exact`; `run` -> `aarch64`/`7.3.11-200.fc44.aarch64`/
+    `SPL_PRESENT`/`FEDORA_ARM64_RUN_OK` rc=0.
+  - **AlmaLinux 9 arm64** (`5.14.0-741.38.1.el9_9.aarch64`): cross-built
+    `spl.ko`/`zfs.ko`; `test` PASS (`HB_RESULT PASS threads=12 bind=0
+    expect=0-1 check=exact`); `run` -> `aarch64`/`5.14.0-741.38.1.el9_9.aarch64`/
+    `SPL_PRESENT`/`ALMA_ARM64_RUN_OK` rc=0 with the expected missing-9p
+    warning (embedded command works; `/mnt/host` unavailable).
+  - **RockyLinux 9 arm64** (`5.14.0-741.38.1.el9_9.aarch64`): cross-built
+    `spl.ko`/`zfs.ko`; `test` PASS (`HB_RESULT PASS threads=12 bind=0
+    expect=0-1 check=exact`); `run` -> `aarch64`/`5.14.0-741.38.1.el9_9.aarch64`/
+    `SPL_PRESENT`/`ROCKY_ARM64_RUN_OK` rc=0 with the expected missing-9p
+    warning.
+  - **Debian trixie arm64** (`6.12.117+deb13`): fetch/manifest/normalization/
+    boot-module closure succeeded, but cross-build is blocked by Debian's
+    arm64 `linux-kbuild-6.12.117+deb13` package shipping only prebuilt arm64
+    host tools and no kbuild tool sources (`scripts/basic/fixdep`, `kallsyms`,
+    `unifdef`, `genksyms`, `conf`, `modpost` missing sources). Exact
+    package-gap error reported; no modules built. The kernel still booted in
+    QEMU without OpenZFS modules via `run` -> `aarch64`/`6.12.117+deb13-arm64`/
+    `DEBIAN_ARM64_BOOT_OK` rc=0.
+  - **Rootfs/QEMU fixes found live:** cross static dropbear initially failed
+    because the arm64 sysroot lacks `crypt()`; the harness now probes `crypt()`
+    and builds key-only dropbear (`localoptions.h`) when unavailable, and arm64
+    `rcS` omits dropbear's password-only `-s -g` options. arm64 cpio/device/
+    console (`ttyAMA0`), gzip/zboot normalization, module closure, and
+    `trixie`/`ubuntu`/`fedora`/`alma`/`rocky` amd64 list/fetch plus Debian and
+    Fedora amd64 build/test regressions all passed in the same temp data dir.
+
+Blocked/skipped and explicit limitations:
+
+- **Debian arm64 module cross-build** is blocked by Debian's prebuilt-only
+  `linux-kbuild-*` arm64 package (no kbuild tool sources to rebuild host tools
+  on amd64; exact package-gap error). Debian arm64 acquisition, normalization,
+  boot-module closure and moduleless QEMU boot were validated; use full kernel
+  source, matching host-arch kbuild tools, or an arm64 host to build modules.
+- **RHEL live access is unverified**; no credentials/subscription were used.
+  Only the subscription-gated error path and a local `file://` repository
+  fixture were validated.
+- **Arm64 userland export is deferred** (`userland` is amd64-host-only);
+  amd64 userland export shared with an arm64 guest is rejected clearly. Arm64
+  QGA runtime is deferred; `qga` reports an explicit unavailable error when
+  state records `qga_available: false`.
+- **GPG verification is best-effort:** package/metadata checksums are mandatory
+  (SHA256, or SHA512 when that is the only published hash, with computed SHA256
+  always stored), while GPG status is recorded truthfully. Ubuntu archive and
+  Fedora keyrings are absent on this host, so those signatures are recorded
+  `unverified`; AlmaLinux/RockyLinux repomd signatures verified live with
+  downloaded repo keys. RPM package signature verification remains
+  `NOKEY`/`unverified` without system key import.
+- **Ubuntu backports** currently publish no kernel packages; the stream is
+  reported unpublished rather than falling back to another pocket.
+- **Debian `System.map`** is often a deliberate placeholder (symbols live in
+  dbg packages); builds do not require symbols, and placeholder files are
+  recorded. Ubuntu `System.map` is shipped by the modules package and not
+  extracted during normal fetch (metadata recorded; not required for build).
+- **Prune does not remove unpublished identities** (optional feature not
+  implemented); it handles stale temp/index/meta and duplicate/superseded
+  extractions only.
+- **Version pinning** requires the old version to remain in the repository
+  index (or already be extracted/cached); replacement/prune can remove old
+  extractions while preserving builds/logs/userland.
+- **Historical RPM lists:** Fedora/AlmaLinux/RockyLinux indexes retain all kernel
+  versions for `--id` pinning, so `list` output can be long; target `--release`,
+  `--arch` and `--grep` to narrow it.
+- **Existing custom kernels** lack distro metadata; they are exempt from
+  adapter list/refresh/prune and remain buildable/testable through their IDs.
+- **No host kernel module load, host pool, sudo, package install or git commit**
+  is performed by the harness or validation.
+
+## Example matrix loop
+
+```sh
+K=~/workspace/vm/kernel-harness/kernel-harness.py
+for id in \
+    debian-trixie-default-amd64-6.12.117+deb13 \
+    ubuntu-24.04-ga-amd64-6.8.0-163-generic \
+    fedora-44-default-amd64-7.3.11-200.fc44.x86_64 \
+    almalinux-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64 \
+    rocky-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64; do
+    $K fetch --id "$id"
+    $K build "$id" --label patched --worktree-diff
+    $K build "$id" --label base --ref openzfs/master
+    for mode in isolcpus nohz_full; do
+        $K test "$id" --label patched --mode "$mode" --bind 0
+        $K test "$id" --label patched --mode "$mode" --bind 1
+        $K test "$id" --label base --mode "$mode" --bind 1 --expect fail
+    done
+done
+```
+
+## Cleanup / reset
+
+`prune --dry-run` first is safer than deleting whole directories when existing
+builds/logs/userland are still wanted. Granular cleanup (`clean` subcommand,
+`prune --unpublished`, pinning) is planned for the next phase; it is not
+available yet. Until then, reset only specific runtime subdirectories under
+`data/` after inspecting them, for example:
+
+```sh
+K=~/workspace/vm/kernel-harness/kernel-harness.py
+D=~/workspace/vm/kernel-harness/data
+$K prune --dry-run
+rm -rf "$D/cache/index" "$D/cache/meta" "$D/cache/tmp"   # cached indexes/meta/staging
+rm -rf "$D/logs"                                         # boot logs
+# Remove specific unwanted kernels/builds explicitly, e.g.:
+# rm -rf "$D/kernels/<id>" "$D/build/<id>/<label>"
+```
+
+Never delete the repository root or `data/cache/ssh` (SSH keys) unless you
+intend to lose them. Runtime data must stay under `data/` and outside git; do
+not put fetched kernels or build trees in the repo root.
