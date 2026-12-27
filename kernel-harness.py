@@ -117,6 +117,7 @@ ARCH_ALIASES = {
 INDEX_TTL = 24 * 3600
 PRUNE_STALE_AGE = 6 * 3600
 MANIFEST_SCHEMA = 2
+PIN_MARKER = ".pinned"
 DEBIAN_ABS_PATH_PREFIXES = (
     b"/usr/src/linux-headers-",
     b"/usr/src/linux-kbuild-",
@@ -597,6 +598,21 @@ def atomic_install_dir(staging, target, data_dir):
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     backup = None
+    pinned_bytes = None
+    if target.is_dir() and not target.is_symlink():
+        marker = target / PIN_MARKER
+        if marker.is_file() and not marker.is_symlink():
+            try:
+                pinned_bytes = marker.read_bytes()
+            except OSError as e:
+                fail(f"cannot read pin marker {marker}: {e}")
+    if pinned_bytes is not None and \
+            not (staging / PIN_MARKER).exists() and \
+            not (staging / PIN_MARKER).is_symlink():
+        try:
+            atomic_write_bytes(staging / PIN_MARKER, pinned_bytes)
+        except OSError as e:
+            fail(f"cannot preserve pin marker for {target}: {e}")
     try:
         if target.exists() or target.is_symlink():
             tmp_root = Path(data_dir) / "cache" / "tmp"
@@ -1326,12 +1342,86 @@ def remove_kernel_extraction(data_dir, kernel_dir):
     return trash
 
 
+def pin_marker_path(kernel_dir):
+    return Path(kernel_dir) / PIN_MARKER
+
+
+def is_pinned_kernel(kernel_dir):
+    marker = pin_marker_path(kernel_dir)
+    return marker.is_file() or marker.is_symlink()
+
+
+def read_pin_marker(kernel_dir):
+    marker = pin_marker_path(kernel_dir)
+    if not (marker.is_file() or marker.is_symlink()):
+        return None
+    if marker.is_symlink():
+        return {"schema": 1, "pinned": True,
+                "error": "pin marker is a symlink"}
+    try:
+        obj = json.loads(marker.read_text())
+    except (OSError, ValueError) as e:
+        return {"schema": 1, "pinned": True, "error": str(e)}
+    if not isinstance(obj, dict):
+        return {"schema": 1, "pinned": True,
+                "error": "pin marker is not a JSON object"}
+    return obj
+
+
+def pin_kernel_dir(kernel_dir, reason=None, update=False):
+    """Write or update the sidecar .pinned marker without touching manifest."""
+    kernel_dir = Path(kernel_dir)
+    marker = pin_marker_path(kernel_dir)
+    existing = None
+    if is_pinned_kernel(kernel_dir):
+        existing = read_pin_marker(kernel_dir) or {}
+        if not update and reason is None:
+            return existing, False
+    now = int(time.time())
+    pinned_at = now
+    pinned_at_iso = iso_time(now)
+    if isinstance(existing, dict) and existing.get("pinned_at") is not None:
+        try:
+            pinned_at = int(existing["pinned_at"])
+            pinned_at_iso = existing.get("pinned_at_iso") or iso_time(
+                pinned_at)
+        except (TypeError, ValueError):
+            pass
+    payload = {
+        "schema": 1,
+        "pinned": True,
+        "pinned_at": pinned_at,
+        "pinned_at_iso": pinned_at_iso,
+    }
+    if reason is not None:
+        payload["reason"] = str(reason)
+    elif isinstance(existing, dict) and existing.get("reason") is not None:
+        payload["reason"] = existing["reason"]
+    if isinstance(existing, dict) and existing.get("error"):
+        payload["previous_error"] = existing["error"]
+    atomic_write_json(marker, payload)
+    return payload, True
+
+
+def unpin_kernel_dir(kernel_dir):
+    marker = pin_marker_path(kernel_dir)
+    if marker.is_file() or marker.is_symlink():
+        marker.unlink(missing_ok=True)
+        return True
+    return False
+
+
 def cleanup_previous_identity_extractions(data_dir, identity, keep_id,
-                                          verbose=True):
+                                          verbose=True, include_pinned=False):
     """Remove superseded extractions for the same identity after install."""
     removed = []
     for kernel_dir, _km in list_identity_extractions(data_dir, identity):
         if kernel_dir.name == keep_id:
+            continue
+        if is_pinned_kernel(kernel_dir) and not include_pinned:
+            if verbose:
+                print(f"keeping pinned previous extraction: {kernel_dir}",
+                      file=sys.stderr)
             continue
         try:
             remove_kernel_extraction(data_dir, kernel_dir)
@@ -2840,7 +2930,7 @@ class DebianAdapter(DistroAdapter):
                 data_dir, cand, selected, module_info)
             if existing is not None and not getattr(args, "force", False):
                 print(f"already fetched: {existing}")
-                return
+                return existing
             target_id = cand["id"]
             target_dir = data_dir / "kernels" / target_id
             if getattr(args, "force", False) and getattr(args, "id", None):
@@ -2976,6 +3066,7 @@ class DebianAdapter(DistroAdapter):
                 print(f"  debs:      {len(records)}, "
                       f"{total // (1024 * 1024)} MiB, "
                       f"{fixed} path-fixed files")
+                return target_dir
             finally:
                 if not installed and staging.exists():
                     shutil.rmtree(staging, ignore_errors=True)
@@ -4328,7 +4419,7 @@ class UbuntuAdapter(DistroAdapter):
                 data_dir, cand, selected, module_records)
             if existing is not None and not getattr(args, "force", False):
                 print(f"already fetched: {existing}")
-                return
+                return existing
             target_id = cand["id"]
             target_dir = data_dir / "kernels" / target_id
             if getattr(args, "force", False) and getattr(args, "id", None):
@@ -4457,6 +4548,7 @@ class UbuntuAdapter(DistroAdapter):
                 print(f"  debs:      {len(records)}, "
                       f"{total // (1024 * 1024)} MiB, "
                       f"{fixed} path-fixed files")
+                return target_dir
             finally:
                 if not installed and staging.exists():
                     shutil.rmtree(staging, ignore_errors=True)
@@ -6715,7 +6807,7 @@ class FedoraAdapter(DistroAdapter):
                 data_dir, cand, selected, module_records)
             if existing is not None and not getattr(args, "force", False):
                 print(f"already fetched: {existing}")
-                return
+                return existing
             target_id = cand["id"]
             target_dir = data_dir / "kernels" / target_id
             if getattr(args, "force", False) and getattr(args, "id", None):
@@ -6863,6 +6955,7 @@ class FedoraAdapter(DistroAdapter):
                 print(f"  rpms:      {len(records)}, "
                       f"{total // (1024 * 1024)} MiB, "
                       f"{fixed} path-fixed files")
+                return target_dir
             finally:
                 if not installed and staging.exists():
                     shutil.rmtree(staging, ignore_errors=True)
@@ -7981,7 +8074,7 @@ class RhelFamilyAdapter(DistroAdapter):
                 data_dir, cand, selected, module_records)
             if existing is not None and not getattr(args, "force", False):
                 print(f"already fetched: {existing}")
-                return
+                return existing
             target_id = cand["id"]
             target_dir = data_dir / "kernels" / target_id
             if getattr(args, "force", False) and getattr(args, "id", None):
@@ -8163,6 +8256,7 @@ class RhelFamilyAdapter(DistroAdapter):
                 print(f"  rpms:      {len(records)}, "
                       f"{total // (1024 * 1024)} MiB, "
                       f"{fixed} path-fixed files")
+                return target_dir
             finally:
                 if not installed and staging.exists():
                     shutil.rmtree(staging, ignore_errors=True)
@@ -8815,7 +8909,13 @@ def _prune_duplicate_extractions(args, data_dir, filters):
 
             entries.sort(key=functools.cmp_to_key(compare_entries))
             keep_dir = entries[0][0]
+            include_pinned = bool(getattr(args, "include_pinned", False))
             for kernel_dir, _km in entries[1:]:
+                if is_pinned_kernel(kernel_dir) and not include_pinned:
+                    print(f"skipped: {kernel_dir} (pinned "
+                          f"duplicate-extraction; pass --include-pinned "
+                          f"to allow)")
+                    continue
                 if args.dry_run:
                     count = _prune_report(
                         args, count, kernel_dir, "duplicate-extraction",
@@ -8833,14 +8933,182 @@ def _prune_duplicate_extractions(args, data_dir, filters):
     return count
 
 
+def _unpublished_suite(identity):
+    if identity.distro == "debian":
+        if identity.stream == "default":
+            return identity.release
+        return f"{identity.release}-{identity.stream}"
+    return f"{identity.release}-{identity.stream}"
+
+
+def _load_cached_index_only(adapter, data_dir, identity):
+    data_dir = Path(data_dir)
+    arch = canonical_arch(identity.arch)
+    adapter.validate_stream(identity.stream)
+    paths = [cache_index_path(data_dir, adapter.name, identity.release,
+                              arch, identity.stream)]
+    if adapter.name == "debian" and arch == "amd64":
+        paths.append(data_dir / "cache" / "index" /
+                     f"{_unpublished_suite(identity)}.json")
+    path = next((p for p in paths if p.is_file()), None)
+    if path is None:
+        fail(f"offline: no cached index for {adapter.name} "
+             f"{identity.release}/{identity.stream}/{arch} "
+             f"(checked {', '.join(str(p) for p in paths)})")
+    try:
+        obj = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        fail(f"offline: cannot read cached index {path}: {e}")
+    packages = obj.get("packages")
+    if not isinstance(packages, dict):
+        fail(f"offline: cached index {path} has no package map")
+    meta = {
+        "distro": adapter.name,
+        "release": identity.release,
+        "stream": identity.stream,
+        "arch": arch,
+        "suite": obj.get("suite") or _unpublished_suite(identity),
+        "fetched": obj.get("fetched"),
+        "source": obj.get("source") if isinstance(obj.get("source"), dict)
+        else {},
+    }
+    for key in ("series", "repo_arch", "package_versions", "distro_arch"):
+        if key in obj:
+            meta[key] = obj[key]
+    if adapter.name == "ubuntu" and not meta.get("series"):
+        series_dir = (data_dir / "cache" / "meta" / "ubuntu" /
+                      "series.json")
+        try:
+            series_obj = json.loads(series_dir.read_text())
+            for entry in series_obj.get("series") or []:
+                if str(entry.get("version")) == str(identity.release):
+                    meta["series"] = entry.get("name")
+                    break
+        except (OSError, ValueError):
+            pass
+    return packages, meta
+
+
+def _load_unpublished_index(adapter, data_dir, identity, offline, refresh):
+    if offline:
+        if refresh:
+            fail("--offline cannot be combined with --refresh")
+        return _load_cached_index_only(adapter, data_dir, identity)
+    return adapter.load_index(
+        data_dir, identity.release, identity.stream, identity.arch,
+        refresh=refresh)
+
+
+def _kernel_matches_published_candidate(kernel_dir, km, cand):
+    kernel_dir = Path(kernel_dir)
+    km_names = {kernel_dir.name, km.get("id"), km.get("canonical_id")}
+    km_names.update(km.get("legacy_ids") or [])
+    cand_names = {cand.get("id"), cand.get("canonical_id")}
+    cand_names.update(cand.get("legacy_ids") or [])
+    left = {str(n) for n in km_names if n}
+    right = {str(n) for n in cand_names if n}
+    if left & right:
+        return True
+    cand_suffix = cand.get("suffix")
+    km_suffix = km.get("suffix")
+    if cand_suffix and km_suffix and str(cand_suffix) == str(km_suffix):
+        return True
+    cand_rel = cand.get("kernel_release") or cand.get("kernel_release_hint")
+    km_rel = km.get("kernel_release")
+    if cand_rel and km_rel and str(cand_rel) == str(km_rel):
+        return True
+    return False
+
+
+def _prune_unpublished(args, data_dir, filters):
+    data_dir = Path(data_dir)
+    offline = bool(getattr(args, "offline", False))
+    refresh = bool(getattr(args, "refresh", False))
+    include_pinned = bool(getattr(args, "include_pinned", False))
+    if offline and refresh:
+        fail("--offline cannot be combined with --refresh")
+    groups = {}
+    for kernel_dir in iter_kernel_dirs(data_dir):
+        if kernel_dir.is_symlink():
+            continue
+        try:
+            km = _load_manifest_file(kernel_dir)
+        except HarnessError as e:
+            print(f"warning: skipping unreadable kernel manifest "
+                  f"{kernel_dir}: {e}", file=sys.stderr)
+            continue
+        distro = str(km.get("distro") or "")
+        if distro == "custom":
+            continue
+        if distro not in ADAPTERS:
+            print(f"skipped: source {distro or 'unknown'} for "
+                  f"{kernel_dir} is unsupported; preserving extraction")
+            continue
+        identity = Identity(*km["identity"])
+        if not _prune_identity_matches(
+                filters, identity, (km.get("series"),)):
+            continue
+        groups.setdefault(identity, []).append((kernel_dir, km))
+    count = 0
+    for identity in sorted(groups):
+        entries = groups[identity]
+        adapter = ADAPTERS.get(identity.distro)
+        suite = _unpublished_suite(identity)
+        try:
+            pkgs, meta = _load_unpublished_index(
+                adapter, data_dir, identity, offline, refresh)
+            if isinstance(pkgs, dict) and not pkgs:
+                cands = []
+            else:
+                cands = adapter.candidates_for_suite(
+                    suite, pkgs, identity.arch, meta)
+        except HarnessError as e:
+            names = ", ".join(d.name for d, _km in entries)
+            print(f"skipped: source {identity} unavailable/unverified: "
+                  f"{e}; preserving {len(entries)} extraction(s): "
+                  f"{names}")
+            continue
+        for kernel_dir, km in entries:
+            if any(_kernel_matches_published_candidate(
+                    kernel_dir, km, cand) for cand in cands):
+                continue
+            if is_pinned_kernel(kernel_dir) and not include_pinned:
+                print(f"skipped: {kernel_dir} (pinned unpublished kernel; "
+                      f"pass --include-pinned to allow, or keep it pinned)")
+                continue
+            if args.dry_run:
+                count = _prune_report(
+                    args, count, kernel_dir, "unpublished-identity",
+                    f"identity {identity}, not published by {suite}")
+                continue
+            try:
+                remove_kernel_extraction(data_dir, kernel_dir)
+            except OSError as e:
+                print(f"warning: cannot remove unpublished extraction "
+                      f"{kernel_dir}: {e}", file=sys.stderr)
+                continue
+            count = _prune_report(
+                args, count, kernel_dir, "unpublished-identity",
+                f"identity {identity}, not published by {suite}")
+    return count
+
+
 def cmd_prune(args):
     data_dir = Path(args.data_dir)
     filters = _prune_filters(args)
     stale_age = float(getattr(args, "stale_age", PRUNE_STALE_AGE))
     if stale_age < 0:
         fail("--stale-age must be non-negative")
+    offline = bool(getattr(args, "offline", False))
+    refresh = bool(getattr(args, "refresh", False))
+    if offline and not getattr(args, "unpublished", False):
+        fail("--offline requires --unpublished")
+    if offline and refresh:
+        fail("--offline cannot be combined with --refresh")
     count = 0
     count += _prune_stale_temp(args, data_dir, filters, stale_age)
+    if getattr(args, "unpublished", False):
+        count += _prune_unpublished(args, data_dir, filters)
     count += _prune_caches(args, data_dir, filters)
     count += _prune_duplicate_extractions(args, data_dir, filters)
     if count == 0:
@@ -8848,6 +9116,1329 @@ def cmd_prune(args):
     else:
         suffix = " (dry-run)" if getattr(args, "dry_run", False) else ""
         print(f"prune: {count} removal(s){suffix}")
+
+
+# ---------------------------------------------------------------------------
+# Clean: deliberate deletion of selected runtime data categories.
+# Every target is constrained to known paths under the configured data root;
+# escaping symlinks and active guests/locks are skipped or refused.
+# ---------------------------------------------------------------------------
+
+CLEAN_SCOPES = (
+    "logs", "builds", "kernels", "packages", "images", "indexes",
+    "temp", "userland", "run", "share", "ssh", "all",
+)
+CLEAN_ALL_SCOPES = (
+    "logs", "builds", "kernels", "packages", "images", "indexes",
+    "temp", "userland", "run", "share", "ssh",
+)
+CLEAN_SCOPE_FILTERS = {
+    "logs": {"distro", "release", "stream", "arch", "flavor", "kernel",
+             "label", "older_than"},
+    "builds": {"distro", "release", "stream", "arch", "flavor", "kernel",
+               "label", "older_than"},
+    "kernels": {"distro", "release", "stream", "arch", "flavor", "kernel",
+                "older_than"},
+    "packages": {"distro", "release", "arch", "older_than"},
+    "images": {"arch", "older_than"},
+    "indexes": {"distro", "release", "stream", "arch", "older_than"},
+    "temp": {"older_than"},
+    "userland": {"label", "older_than"},
+    "run": {"kernel", "older_than"},
+    "share": {"older_than"},
+    "ssh": {"older_than"},
+}
+CLEAN_IMAGE_NAMES = (
+    "init", "init.stamp", "busybox", "dropbear", "qga", "rootfs",
+    "rootfs.stamp",
+)
+CLEAN_OUTER_IMAGES = ("boot-images", "tool-libs")
+
+
+def parse_older_than(value):
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if value < 0:
+            fail("--older-than must be non-negative")
+        return float(value)
+    raw = str(value).strip().lower()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhdw]?)", raw)
+    if not m:
+        fail(f"invalid --older-than '{value}'; use seconds or a suffix "
+             f"s/m/h/d/w (for example 3600, 24h, 7d)")
+    mult = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0,
+            "w": 604800.0}[m.group(2)]
+    return float(m.group(1)) * mult
+
+
+def _clean_filter_name(name):
+    return "--" + name.replace("_", "-")
+
+
+def _clean_parse_filters(args):
+    distros = {str(d).strip().lower() for d in
+               (getattr(args, "distro", None) or []) if str(d).strip()}
+    known = set(ADAPTERS) | {"custom"}
+    for distro in sorted(distros):
+        if distro not in known:
+            fail(f"unknown distro '{distro}' for clean; supported: "
+                 f"{', '.join(sorted(known))}")
+    releases = {str(r).strip().lower() for r in
+                (getattr(args, "release", None) or []) if str(r).strip()}
+    streams = {str(s).strip().lower() for s in
+               (getattr(args, "stream", None) or []) if str(s).strip()}
+    arches = set(parse_arch_args(getattr(args, "arch", None)))
+    flavors = {str(f).strip().lower() for f in
+               (getattr(args, "flavor", None) or []) if str(f).strip()}
+    kernels = [str(k).strip() for k in
+               (getattr(args, "kernel", None) or []) if str(k).strip()]
+    labels = [str(l).strip() for l in
+              (getattr(args, "label", None) or []) if str(l).strip()]
+    older = parse_older_than(getattr(args, "older_than", None))
+    present = set()
+    if distros:
+        present.add("distro")
+    if releases:
+        present.add("release")
+    if streams:
+        present.add("stream")
+    if arches:
+        present.add("arch")
+    if flavors:
+        present.add("flavor")
+    if kernels:
+        present.add("kernel")
+    if labels:
+        present.add("label")
+    if older is not None:
+        present.add("older_than")
+    return {
+        "distros": distros,
+        "releases": releases,
+        "streams": streams,
+        "arches": arches,
+        "flavors": flavors,
+        "kernels": kernels,
+        "labels": labels,
+        "older_than": older,
+        "present": present,
+    }
+
+
+def _clean_has_identity_filters(filters):
+    return bool(filters["distros"] or filters["releases"] or
+                filters["streams"] or filters["arches"] or
+                filters["flavors"])
+
+
+def _clean_validate_scope_filters(scope, filters):
+    if scope == "all":
+        return
+    allowed = CLEAN_SCOPE_FILTERS[scope]
+    unsupported = sorted(filters["present"] - allowed)
+    if unsupported:
+        fail(f"clean {scope} does not support filter(s): " +
+             ", ".join(_clean_filter_name(n) for n in unsupported))
+
+
+def _clean_validate_flags(args, scope):
+    if getattr(args, "include_pinned", False) and scope not in (
+            "kernels", "all"):
+        fail(f"--include-pinned is only valid with clean kernels or "
+             f"clean all (not clean {scope})")
+    if getattr(args, "include_ssh_keys", False) and scope not in (
+            "ssh", "all"):
+        fail(f"--include-ssh-keys is only valid with clean all or "
+             f"clean ssh (not clean {scope})")
+
+
+def _clean_validate_data_root(data_dir):
+    root = Path(data_dir).expanduser().resolve()
+    home = Path.home().resolve()
+    repo = SCRIPT_DIR.resolve()
+    if root.exists() and not root.is_dir():
+        fail(f"clean data directory is not a directory: {root}")
+    protected = {
+        Path("/"), Path("/home"), Path("/root"), Path("/usr"), Path("/etc"),
+        Path("/var"), Path("/tmp"), Path("/opt"), Path("/boot"),
+        Path("/bin"), Path("/sbin"), Path("/lib"), Path("/lib64"),
+        Path("/proc"), Path("/sys"), Path("/dev"), Path("/run"),
+    }
+    if root in protected:
+        fail(f"refusing dangerous data directory for clean: {root}")
+    if root == home or root.parent in (Path("/home"), Path("/root")):
+        fail(f"refusing home directory as clean data directory: {root}")
+    if root == repo or root in repo.parents:
+        fail(f"refusing repository/source path as clean data directory: "
+             f"{root}")
+    try:
+        rel = root.relative_to(repo)
+    except ValueError:
+        rel = None
+    if rel is not None:
+        parts = rel.parts
+        allowed = ((parts and parts[0] == "data") or
+                   (len(parts) >= 2 and parts[:2] == ("tests", "tmp")))
+        if not allowed:
+            fail(f"refusing clean data directory inside repository "
+                 f"source tree: {root}")
+    for marker in (".git", "kernel-harness.py", "configure.ac"):
+        if (root / marker).exists():
+            fail(f"refusing repository/source-like path as clean data "
+                 f"directory: {root}")
+    return root
+
+
+def _clean_within(child, root):
+    try:
+        Path(child).resolve(strict=False).relative_to(Path(root).resolve())
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+def _clean_is_ancestor(ancestor, path):
+    ancestor = Path(ancestor)
+    path = Path(path)
+    if ancestor == path:
+        return True
+    try:
+        path.relative_to(ancestor)
+        return True
+    except ValueError:
+        return False
+
+
+def _clean_target_ok(root, target):
+    root = Path(root).resolve()
+    target = Path(target)
+    if not target.is_absolute():
+        target = root / target
+    try:
+        rel = target.relative_to(root)
+    except ValueError:
+        return False, "outside data directory"
+    if not rel.parts or any(p in ("", ".", "..") for p in rel.parts):
+        return False, "invalid target path"
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            if not _clean_within(cur, root):
+                return False, "symlink escapes data directory"
+            return False, "refusing to traverse symlink in target path"
+    if target.is_symlink() and not _clean_within(target, root):
+        return False, "symlink escapes data directory"
+    if not _clean_within(target, root):
+        return False, "path resolves outside data directory"
+    return True, None
+
+
+def _clean_scan_escaping(root, target):
+    root = Path(root).resolve()
+    target = Path(target)
+    found = []
+    if target.is_symlink():
+        if not _clean_within(target, root):
+            found.append(target)
+        return found
+    if not target.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(str(target),
+                                               followlinks=False):
+        for name in list(dirnames) + list(filenames):
+            p = Path(dirpath) / name
+            if p.is_symlink() and not _clean_within(p, root):
+                found.append(p)
+    return found
+
+
+def _clean_new_plan():
+    return {
+        "entries": [],
+        "entry_paths": set(),
+        "skipped": [],
+        "skip_keys": set(),
+        "notes": [],
+        "note_keys": set(),
+        "final_cleanup": [],
+    }
+
+
+def _clean_note(plan, message):
+    if message not in plan["note_keys"]:
+        plan["note_keys"].add(message)
+        plan["notes"].append(message)
+
+
+def _clean_skip(plan, path, reason):
+    key = (str(path), str(reason))
+    if key in plan["skip_keys"]:
+        return
+    plan["skip_keys"].add(key)
+    plan["skipped"].append((Path(path), reason))
+
+
+def _clean_add_entry(plan, root, path, reason, cleanup_root=None,
+                     lock_check=False):
+    path = Path(path)
+    if path in plan["entry_paths"]:
+        return
+    for existing in plan["entries"]:
+        epath = existing["path"]
+        if _clean_is_ancestor(epath, path):
+            return
+    for existing in list(plan["entries"]):
+        epath = existing["path"]
+        if _clean_is_ancestor(path, epath):
+            plan["entries"].remove(existing)
+            plan["entry_paths"].discard(epath)
+    ok, why = _clean_target_ok(root, path)
+    if not ok:
+        _clean_skip(plan, path, why)
+        return
+    if not (path.exists() or path.is_symlink()):
+        return
+    for bad in _clean_scan_escaping(root, path):
+        _clean_skip(plan, bad, "symlink escapes data directory")
+    plan["entries"].append({
+        "path": path,
+        "reason": reason,
+        "cleanup_root": Path(cleanup_root) if cleanup_root is not None
+        else None,
+        "lock_check": bool(lock_check),
+    })
+    plan["entry_paths"].add(path)
+
+
+def _clean_older_ok(path, older_than):
+    if older_than is None:
+        return True
+    try:
+        age = time.time() - Path(path).lstat().st_mtime
+    except OSError:
+        return False
+    return age > older_than
+
+
+def _clean_ident_matches(filters, distro, release, stream, arch):
+    if filters["distros"] and str(distro or "").lower() not in \
+            filters["distros"]:
+        return False
+    if filters["releases"] and str(release or "").lower() not in \
+            filters["releases"]:
+        return False
+    if filters["streams"]:
+        if stream is None or str(stream).lower() not in filters["streams"]:
+            return False
+    if filters["arches"]:
+        if arch is None or str(arch).lower() not in filters["arches"]:
+            return False
+    return True
+
+
+def _clean_kernel_catalog(data_dir):
+    catalog = {}
+    aliases = {}
+    kroot = Path(data_dir) / "kernels"
+    if not kroot.is_dir() or kroot.is_symlink():
+        return catalog, aliases
+    for d in sorted(kroot.iterdir(), key=lambda p: p.name):
+        if not d.is_dir() or d.is_symlink():
+            continue
+        pinned = is_pinned_kernel(d)
+        km = None
+        error = None
+        if (d / "manifest.json").is_file():
+            try:
+                km = _load_manifest_file(d)
+            except HarnessError as e:
+                error = str(e)
+        names = {d.name}
+        if km is not None:
+            for name in ([km.get("id"), km.get("canonical_id")] +
+                         list(km.get("legacy_ids") or [])):
+                if name:
+                    names.add(str(name))
+        entry = {
+            "path": d,
+            "name": d.name,
+            "km": km,
+            "error": error,
+            "names": names,
+            "pinned": pinned,
+        }
+        catalog[d.name] = entry
+        for name in names:
+            aliases.setdefault(name, set()).add(d.name)
+    return catalog, aliases
+
+
+def _clean_allowed_kernel_names(filters, catalog, aliases):
+    if not filters["kernels"]:
+        return None, set()
+    names = set()
+    dirs = set()
+    for req in filters["kernels"]:
+        req = str(req)
+        names.add(req)
+        if req in catalog:
+            dirs.add(req)
+        for dname in aliases.get(req, ()):
+            dirs.add(dname)
+    for dname in dirs:
+        names.add(dname)
+        entry = catalog.get(dname)
+        if entry is not None:
+            names.update(entry["names"])
+    return names, dirs
+
+
+def _clean_kernel_meta_matches(km, filters):
+    if not _clean_has_identity_filters(filters):
+        return True
+    if km is None:
+        return False
+    if filters["distros"] and \
+            str(km.get("distro") or "").lower() not in filters["distros"]:
+        return False
+    if filters["releases"] and \
+            str(km.get("release") or "").lower() not in filters["releases"]:
+        return False
+    if filters["streams"] and \
+            str(km.get("stream") or "").lower() not in filters["streams"]:
+        return False
+    if filters["arches"] and \
+            str(km.get("arch") or "").lower() not in filters["arches"]:
+        return False
+    if filters["flavors"]:
+        flavor = str(km.get("flavor") or "generic").strip().lower()
+        if flavor not in filters["flavors"]:
+            return False
+    return True
+
+
+def _clean_known_owner(name, catalog):
+    matches = []
+    for entry in catalog.values():
+        for n in entry["names"]:
+            if n and (name == n or name.startswith(n + "-")):
+                matches.append((len(n), entry["name"], entry))
+    if not matches:
+        return None, None
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    return matches[0][2], matches[0][1]
+
+
+def _clean_collect_logs(plan, root, filters, catalog, allowed_names):
+    lroot = root / "logs"
+    if not (lroot.exists() or lroot.is_symlink()):
+        return
+    if not filters["present"]:
+        _clean_add_entry(plan, root, lroot, "logs")
+        return
+    if lroot.is_symlink() or not lroot.is_dir():
+        _clean_add_entry(plan, root, lroot, "logs")
+        return
+    for child in sorted(lroot.iterdir(), key=lambda p: p.name):
+        name = child.name
+        owner = None
+        owner_name = None
+        if allowed_names is not None:
+            if not any(name == n or name.startswith(n + "-")
+                       for n in allowed_names):
+                continue
+        if (_clean_has_identity_filters(filters) or filters["labels"]):
+            owner, owner_name = _clean_known_owner(name, catalog)
+            if owner is None:
+                continue
+            if _clean_has_identity_filters(filters) and \
+                    not _clean_kernel_meta_matches(owner["km"], filters):
+                continue
+            if filters["labels"] and owner_name:
+                rest = name[len(owner_name):].lstrip("-")
+                if not any(rest == label or
+                           rest.startswith(label + "-") or
+                           rest.startswith(label + ".")
+                           for label in filters["labels"]):
+                    continue
+        if not _clean_older_ok(child, filters["older_than"]):
+            continue
+        _clean_add_entry(plan, root, child, "log",
+                         cleanup_root=lroot)
+
+
+def _clean_collect_builds(plan, root, filters, catalog, allowed_names):
+    broot = root / "build"
+    if not (broot.exists() or broot.is_symlink()):
+        return
+    if not filters["present"]:
+        _clean_add_entry(plan, root, broot, "builds")
+        return
+    if broot.is_symlink() or not broot.is_dir():
+        _clean_add_entry(plan, root, broot, "builds")
+        return
+    for kd in sorted(broot.iterdir(), key=lambda p: p.name):
+        if not kd.is_dir() or kd.is_symlink():
+            continue
+        kid = kd.name
+        entry = catalog.get(kid)
+        names = {kid}
+        if entry is not None:
+            names.update(entry["names"])
+        if allowed_names is not None and not (names & allowed_names):
+            continue
+        if _clean_has_identity_filters(filters):
+            if entry is None or entry["km"] is None:
+                continue
+            if not _clean_kernel_meta_matches(entry["km"], filters):
+                continue
+        for ld in sorted(kd.iterdir(), key=lambda p: p.name):
+            label = ld.name
+            if filters["labels"] and label not in filters["labels"]:
+                continue
+            if not _clean_older_ok(ld, filters["older_than"]):
+                continue
+            _clean_add_entry(plan, root, ld, f"build {kid}/{label}",
+                             cleanup_root=broot)
+
+
+def _clean_collect_kernels(plan, root, filters, catalog, allowed_names,
+                           include_pinned):
+    kroot = root / "kernels"
+    if not (kroot.exists() or kroot.is_symlink()):
+        return
+    if kroot.is_symlink() or not kroot.is_dir():
+        if not filters["present"]:
+            _clean_add_entry(plan, root, kroot, "kernels")
+        return
+    for path in sorted(kroot.iterdir(), key=lambda p: p.name):
+        entry = catalog.get(path.name)
+        names = set(entry["names"]) if entry is not None else {path.name}
+        km = entry["km"] if entry is not None else None
+        if allowed_names is not None and not (names & allowed_names):
+            continue
+        if _clean_has_identity_filters(filters):
+            if km is None:
+                if path.is_dir() and not path.is_symlink():
+                    _clean_skip(plan, path,
+                                "manifest unreadable; not selected by "
+                                "identity filter")
+                continue
+            if not _clean_kernel_meta_matches(km, filters):
+                continue
+        if not _clean_older_ok(path, filters["older_than"]):
+            continue
+        pinned = path.is_dir() and not path.is_symlink() and \
+            is_pinned_kernel(path)
+        if pinned and not include_pinned:
+            _clean_skip(plan, path,
+                        "pinned kernel; pass --include-pinned to remove")
+            continue
+        _clean_add_entry(plan, root, path, "kernel extraction")
+
+
+def _deb_filename_arch(name):
+    low = name.lower()
+    if "_arm64." in low:
+        return "arm64"
+    if "_amd64." in low:
+        return "amd64"
+    if "_all." in low:
+        return "all"
+    return None
+
+
+def _clean_collect_packages(plan, root, filters):
+    pkgs_root = root / "cache" / "pkgs"
+    debs_root = root / "cache" / "debs"
+    if not filters["present"]:
+        for base in (pkgs_root, debs_root):
+            if base.exists() or base.is_symlink():
+                _clean_add_entry(plan, root, base, "packages")
+        cache_root = root / "cache"
+        if cache_root.is_dir() and not cache_root.is_symlink():
+            for child in sorted(cache_root.iterdir(), key=lambda p: p.name):
+                if child.is_dir() or child.is_symlink():
+                    continue
+                if child.name.endswith(".part") or ".part." in child.name:
+                    _clean_add_entry(plan, root, child,
+                                     "partial package download")
+        return
+    for base in (pkgs_root, debs_root):
+        if not base.is_dir() or base.is_symlink():
+            if base.is_symlink():
+                _clean_add_entry(plan, root, base, "packages")
+            continue
+        for bad in _clean_scan_escaping(root, base):
+            _clean_skip(plan, bad, "symlink escapes data directory")
+        for dirpath, _dirnames, filenames in os.walk(str(base),
+                                                       followlinks=False):
+            for filename in sorted(filenames):
+                path = Path(dirpath) / filename
+                if path.is_symlink() and not _clean_within(path, root):
+                    _clean_skip(plan, path,
+                                "symlink escapes data directory")
+                    continue
+                if base == pkgs_root:
+                    try:
+                        parts = path.relative_to(pkgs_root).parts
+                    except ValueError:
+                        continue
+                    if len(parts) >= 4:
+                        distro, release, arch = parts[0], parts[1], parts[2]
+                        if not _clean_ident_matches(
+                                filters, distro, release, None, arch):
+                            continue
+                    elif filters["distros"] or filters["releases"] or \
+                            filters["arches"]:
+                        continue
+                else:
+                    try:
+                        parts = path.relative_to(debs_root).parts
+                    except ValueError:
+                        continue
+                    suite = parts[0] if len(parts) >= 2 else None
+                    release, stream = (debian_split_suite(suite)
+                                       if suite else (None, None))
+                    file_arch = _deb_filename_arch(filename)
+                    if filters["arches"] and (
+                            file_arch is None or
+                            file_arch not in filters["arches"]):
+                        continue
+                    if not _clean_ident_matches(
+                            filters, "debian", release, stream,
+                            file_arch if file_arch != "all" else None):
+                        continue
+                if not _clean_older_ok(path, filters["older_than"]):
+                    continue
+                _clean_add_entry(plan, root, path, "package file",
+                                 cleanup_root=base)
+    cache_root = root / "cache"
+    if cache_root.is_dir() and not cache_root.is_symlink():
+        for child in sorted(cache_root.iterdir(), key=lambda p: p.name):
+            if child.is_dir() or child.is_symlink():
+                continue
+            if child.name.endswith(".part") or ".part." in child.name:
+                if not _clean_older_ok(child, filters["older_than"]):
+                    continue
+                _clean_add_entry(plan, root, child,
+                                 "partial package download")
+
+
+def _clean_collect_images(plan, root, filters, data_dir):
+    cache = root / "cache"
+    arches = filters["arches"]
+    for arch in CANONICAL_ARCHES:
+        if arches and arch not in arches:
+            continue
+        prof = ARCH_ROOTFS_PROFILES[arch]
+        sub = prof["cache_subdir"]
+        base = cache if sub is None else cache / sub
+        cleanup = None if sub is None else base
+        for name in CLEAN_IMAGE_NAMES:
+            path = base / name
+            if not (path.exists() or path.is_symlink()):
+                continue
+            if not _clean_older_ok(path, filters["older_than"]):
+                continue
+            _clean_add_entry(plan, root, path, f"cache image ({arch})",
+                             cleanup_root=cleanup)
+    boot = cache / "boot-images"
+    if (boot.exists() or boot.is_symlink()) and \
+            (not arches or "arm64" in arches):
+        if _clean_older_ok(boot, filters["older_than"]):
+            _clean_add_entry(plan, root, boot,
+                             "derived boot-image cache")
+    tools = cache / "tool-libs"
+    if (tools.exists() or tools.is_symlink()) and not arches:
+        if _clean_older_ok(tools, filters["older_than"]):
+            _clean_add_entry(plan, root, tools,
+                             "shared host tool runtime cache")
+
+
+def _clean_meta_index_identity(distro, release, stream, arch, subdir=None):
+    if distro == "ubuntu":
+        if subdir == "backports":
+            mapped = "backports"
+        elif subdir in ("release", "updates", "security"):
+            mapped = "ga"
+        else:
+            return None
+        return distro, release, mapped, arch
+    if distro == "debian":
+        if subdir not in (None, "default", "backports"):
+            return None
+        return distro, release, subdir or stream, arch
+    if distro == "fedora":
+        if subdir is not None and subdir not in ("ga", "updates"):
+            return None
+        return distro, release, "default", arch
+    if distro in RHEL_FAMILY_NAMES:
+        if subdir == "keys":
+            return None
+        if subdir is not None and subdir not in (
+                "BaseOS", "AppStream", "ga", "updates"):
+            return None
+        return distro, release, "default", arch
+    return None
+
+
+def _clean_index_matches(filters, distro, release, stream, arch):
+    if not filters["present"]:
+        return True
+    if filters["distros"] and distro not in filters["distros"]:
+        return False
+    if filters["releases"] and str(release).lower() not in \
+            filters["releases"]:
+        return False
+    if filters["arches"] and str(arch).lower() not in filters["arches"]:
+        return False
+    if filters["streams"]:
+        low = filters["streams"]
+        if stream == "ga" and distro == "ubuntu":
+            if not (low & {"ga", "hwe", "default"}):
+                return False
+        elif stream not in low:
+            return False
+    return True
+
+
+def _clean_collect_indexes(plan, root, filters):
+    cache = root / "cache"
+    index_root = cache / "index"
+    meta_root = cache / "meta"
+    if not _clean_has_identity_filters(filters) and \
+            filters["older_than"] is None:
+        for base in (index_root, meta_root):
+            if base.exists() or base.is_symlink():
+                _clean_add_entry(plan, root, base, "cached indexes/meta")
+        return
+    if index_root.is_dir() and not index_root.is_symlink():
+        for bad in _clean_scan_escaping(root, index_root):
+            _clean_skip(plan, bad, "symlink escapes data directory")
+        index_files = []
+        for dirpath, _dirnames, filenames in os.walk(
+                str(index_root), followlinks=False):
+            for filename in sorted(filenames):
+                if filename.endswith(".json"):
+                    index_files.append(Path(dirpath) / filename)
+        for path in sorted(index_files):
+            if path.is_symlink() and not _clean_within(path, root):
+                _clean_skip(plan, path, "symlink escapes data directory")
+                continue
+            if not path.is_file():
+                continue
+            rel = path.relative_to(index_root).parts
+            if len(rel) == 1:
+                suite = path.stem
+                release, stream = debian_split_suite(suite)
+                distro, arch = "debian", "amd64"
+            elif len(rel) == 4:
+                distro, release, arch = rel[0], rel[1], rel[2]
+                stream = path.stem
+            else:
+                continue
+            if not _clean_index_matches(
+                    filters, distro, release, stream, arch):
+                continue
+            if not _clean_older_ok(path, filters["older_than"]):
+                continue
+            _clean_add_entry(plan, root, path, "cached index",
+                             cleanup_root=index_root)
+    if meta_root.is_dir() and not meta_root.is_symlink():
+        for bad in _clean_scan_escaping(root, meta_root):
+            _clean_skip(plan, bad, "symlink escapes data directory")
+        for distro_dir in sorted(meta_root.iterdir(), key=lambda p: p.name):
+            if not distro_dir.is_dir() or distro_dir.is_symlink():
+                continue
+            distro = distro_dir.name
+            if filters["distros"] and distro not in filters["distros"]:
+                continue
+            for child in sorted(distro_dir.iterdir(), key=lambda p: p.name):
+                if child.is_file() or (child.is_symlink() and
+                                       not child.is_dir()):
+                    if filters["releases"] or filters["streams"] or \
+                            filters["arches"]:
+                        continue
+                    if not _clean_older_ok(child, filters["older_than"]):
+                        continue
+                    _clean_add_entry(plan, root, child,
+                                     "cached discovery metadata",
+                                     cleanup_root=meta_root)
+                    continue
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                release = child.name
+                if filters["releases"] and \
+                        release.lower() not in filters["releases"]:
+                    continue
+                for arch_dir in sorted(child.iterdir(),
+                                       key=lambda p: p.name):
+                    if not arch_dir.is_dir() or arch_dir.is_symlink():
+                        continue
+                    try:
+                        arch = canonical_arch(arch_dir.name)
+                    except HarnessError:
+                        continue
+                    if filters["arches"] and arch not in filters["arches"]:
+                        continue
+                    for sub in sorted(arch_dir.iterdir(),
+                                      key=lambda p: p.name):
+                        if not sub.is_dir() or sub.is_symlink():
+                            continue
+                        mapped = _clean_meta_index_identity(
+                            distro, release, None, arch, subdir=sub.name)
+                        if mapped is None:
+                            continue
+                        _d, _r, stream, _a = mapped
+                        if not _clean_index_matches(
+                                filters, distro, release, stream, arch):
+                            continue
+                        if not _clean_older_ok(sub, filters["older_than"]):
+                            continue
+                        _clean_add_entry(plan, root, sub,
+                                         "cached metadata",
+                                         cleanup_root=meta_root)
+
+
+def _clean_lock_is_active(path):
+    path = Path(path)
+    try:
+        fd = os.open(str(path), os.O_RDWR)
+    except OSError:
+        try:
+            fd = os.open(str(path), os.O_RDONLY)
+        except OSError:
+            return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+
+def _clean_active_locks(data_dir):
+    locks_root = Path(data_dir) / "cache" / "locks"
+    active = []
+    if not locks_root.is_dir() or locks_root.is_symlink():
+        return active
+    for entry in sorted(locks_root.iterdir(), key=lambda p: p.name):
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        if _clean_lock_is_active(entry):
+            active.append(entry)
+    return active
+
+
+def _clean_active_guests(data_dir):
+    run_root = Path(data_dir) / "run"
+    active = []
+    if not run_root.is_dir() or run_root.is_symlink():
+        return active
+    for entry in sorted(run_root.iterdir(), key=lambda p: p.name):
+        if entry.suffix != ".json" or entry.is_symlink() or \
+                not entry.is_file():
+            continue
+        try:
+            state = json.loads(entry.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(state, dict):
+            continue
+        pid = state.get("pid")
+        if pid is not None and pid_alive(pid):
+            kernel = (state.get("kernel") or state.get("kernel_id") or
+                      entry.stem)
+            active.append((str(kernel), pid, entry))
+    return active
+
+
+def _clean_collect_temp(plan, root, filters):
+    cache = root / "cache"
+    tmp_root = cache / "tmp"
+    if tmp_root.is_dir() and not tmp_root.is_symlink():
+        for bad in _clean_scan_escaping(root, tmp_root):
+            _clean_skip(plan, bad, "symlink escapes data directory")
+        active_children = []
+        for entry in sorted(tmp_root.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() and not _clean_within(entry, root):
+                _clean_skip(plan, entry,
+                            "symlink escapes data directory")
+                active_children.append(entry)
+                continue
+            pid = _prune_temp_pid(entry.name)
+            if pid and pid_alive(pid):
+                _clean_skip(plan, entry,
+                            f"active temp (pid {pid} alive)")
+                active_children.append(entry)
+                continue
+            if not _clean_older_ok(entry, filters["older_than"]):
+                continue
+            _clean_add_entry(plan, root, entry, "temp",
+                             cleanup_root=tmp_root)
+        if not filters["present"] and not active_children:
+            try:
+                empty = not any(tmp_root.iterdir())
+            except OSError:
+                empty = False
+            if empty:
+                _clean_add_entry(plan, root, tmp_root, "temp directory")
+    elif tmp_root.is_symlink() or tmp_root.exists():
+        if _clean_older_ok(tmp_root, filters["older_than"]):
+            _clean_add_entry(plan, root, tmp_root, "temp")
+    for base in (cache / "pkgs", cache / "debs", cache / "index",
+                 cache / "meta"):
+        if not base.is_dir() or base.is_symlink():
+            continue
+        for dirpath, _dirnames, filenames in os.walk(str(base),
+                                                       followlinks=False):
+            for filename in sorted(filenames):
+                if not (filename.endswith(".part") or
+                        ".part." in filename or ".tmp." in filename or
+                        ".open." in filename):
+                    continue
+                path = Path(dirpath) / filename
+                if path.is_symlink() and not _clean_within(path, root):
+                    _clean_skip(plan, path,
+                                "symlink escapes data directory")
+                    continue
+                pid = _prune_temp_pid(filename)
+                if pid and pid_alive(pid):
+                    _clean_skip(plan, path,
+                                f"active partial (pid {pid} alive)")
+                    continue
+                if not _clean_older_ok(path, filters["older_than"]):
+                    continue
+                _clean_add_entry(plan, root, path, "stale partial",
+                                 cleanup_root=base)
+    if cache.is_dir() and not cache.is_symlink():
+        for entry in sorted(cache.iterdir(), key=lambda p: p.name):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            if not (entry.name.endswith(".part") or
+                    ".part." in entry.name or ".tmp." in entry.name or
+                    ".open." in entry.name):
+                continue
+            pid = _prune_temp_pid(entry.name)
+            if pid and pid_alive(pid):
+                _clean_skip(plan, entry, f"active partial (pid {pid} alive)")
+                continue
+            if not _clean_older_ok(entry, filters["older_than"]):
+                continue
+            _clean_add_entry(plan, root, entry, "stale partial")
+    locks_root = cache / "locks"
+    if locks_root.is_dir() and not locks_root.is_symlink():
+        for entry in sorted(locks_root.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                if not _clean_within(entry, root):
+                    _clean_skip(plan, entry,
+                                "symlink escapes data directory")
+                continue
+            if not entry.is_file():
+                continue
+            if _clean_lock_is_active(entry):
+                _clean_skip(plan, entry,
+                            "active lock held by a live process")
+                continue
+            if not _clean_older_ok(entry, filters["older_than"]):
+                continue
+            _clean_add_entry(plan, root, entry, "unlocked stale lock",
+                             cleanup_root=locks_root, lock_check=True)
+
+
+def _clean_collect_userland(plan, root, filters):
+    uroot = root / "userland"
+    if not (uroot.exists() or uroot.is_symlink()):
+        return
+    if not filters["present"]:
+        _clean_add_entry(plan, root, uroot, "userland")
+        return
+    if uroot.is_symlink() or not uroot.is_dir():
+        _clean_add_entry(plan, root, uroot, "userland")
+        return
+    for bad in _clean_scan_escaping(root, uroot):
+        _clean_skip(plan, bad, "symlink escapes data directory")
+    for child in sorted(uroot.iterdir(), key=lambda p: p.name):
+        if filters["labels"] and child.name not in filters["labels"]:
+            continue
+        if not _clean_older_ok(child, filters["older_than"]):
+            continue
+        _clean_add_entry(plan, root, child, f"userland {child.name}",
+                         cleanup_root=uroot)
+
+
+def _clean_collect_run(plan, root, filters, allowed_names):
+    rroot = root / "run"
+    if not (rroot.exists() or rroot.is_symlink()):
+        return
+    if not filters["present"]:
+        _clean_add_entry(plan, root, rroot, "run state")
+        return
+    if rroot.is_symlink() or not rroot.is_dir():
+        _clean_add_entry(plan, root, rroot, "run state")
+        return
+    for bad in _clean_scan_escaping(root, rroot):
+        _clean_skip(plan, bad, "symlink escapes data directory")
+    state_names = {}
+    for entry in rroot.iterdir():
+        if entry.suffix != ".json" or not entry.is_file() or \
+                entry.is_symlink():
+            continue
+        names = {entry.stem}
+        try:
+            obj = json.loads(entry.read_text())
+            if isinstance(obj, dict):
+                for key in ("kernel", "kernel_id", "canonical_id"):
+                    if obj.get(key):
+                        names.add(str(obj[key]))
+        except (OSError, ValueError):
+            pass
+        state_names[entry.stem] = names
+    for entry in sorted(rroot.iterdir(), key=lambda p: p.name):
+        if allowed_names is not None:
+            if entry.suffix == ".json":
+                names = state_names.get(entry.stem, {entry.stem})
+            else:
+                base = entry.name
+                for suffix in (".qga.sock", ".qmp.sock", ".lock"):
+                    if base.endswith(suffix):
+                        base = base[:-len(suffix)]
+                        break
+                names = set(state_names.get(base, set()))
+                names.add(base)
+            if not any(str(n) in allowed_names for n in names if n):
+                continue
+        if not _clean_older_ok(entry, filters["older_than"]):
+            continue
+        _clean_add_entry(plan, root, entry, "run state",
+                         cleanup_root=rroot)
+
+
+def _clean_collect_share(plan, root, filters):
+    sroot = root / "share"
+    if not (sroot.exists() or sroot.is_symlink()):
+        return
+    _clean_note(plan, f"warning: cleaning share directory {sroot}; "
+                      f"non-harness files may exist")
+    if not filters["present"]:
+        _clean_add_entry(plan, root, sroot, "share directory")
+        return
+    if sroot.is_symlink() or not sroot.is_dir():
+        _clean_add_entry(plan, root, sroot, "share directory")
+        return
+    for bad in _clean_scan_escaping(root, sroot):
+        _clean_skip(plan, bad, "symlink escapes data directory")
+    for child in sorted(sroot.iterdir(), key=lambda p: p.name):
+        if not _clean_older_ok(child, filters["older_than"]):
+            continue
+        _clean_add_entry(plan, root, child, "share entry",
+                         cleanup_root=sroot)
+
+
+def _clean_collect_ssh(plan, root, filters):
+    sroot = root / "cache" / "ssh"
+    if not (sroot.exists() or sroot.is_symlink()):
+        return
+    if not filters["present"]:
+        _clean_add_entry(plan, root, sroot, "SSH keys")
+        return
+    if sroot.is_symlink() or not sroot.is_dir():
+        _clean_add_entry(plan, root, sroot, "SSH keys")
+        return
+    for bad in _clean_scan_escaping(root, sroot):
+        _clean_skip(plan, bad, "symlink escapes data directory")
+    for child in sorted(sroot.iterdir(), key=lambda p: p.name):
+        if not _clean_older_ok(child, filters["older_than"]):
+            continue
+        _clean_add_entry(plan, root, child, "SSH key",
+                         cleanup_root=sroot)
+
+
+def _clean_collect_scope(plan, scope, args, root, filters, catalog, aliases,
+                         allowed_names, data_dir):
+    include_pinned = bool(getattr(args, "include_pinned", False))
+    if scope == "logs":
+        _clean_collect_logs(plan, root, filters, catalog, allowed_names)
+    elif scope == "builds":
+        _clean_collect_builds(plan, root, filters, catalog, allowed_names)
+    elif scope == "kernels":
+        _clean_collect_kernels(plan, root, filters, catalog, allowed_names,
+                               include_pinned)
+    elif scope == "packages":
+        _clean_collect_packages(plan, root, filters)
+    elif scope == "images":
+        _clean_collect_images(plan, root, filters, data_dir)
+    elif scope == "indexes":
+        _clean_collect_indexes(plan, root, filters)
+    elif scope == "temp":
+        _clean_collect_temp(plan, root, filters)
+    elif scope == "userland":
+        _clean_collect_userland(plan, root, filters)
+    elif scope == "run":
+        _clean_collect_run(plan, root, filters, allowed_names)
+    elif scope == "share":
+        _clean_collect_share(plan, root, filters)
+    elif scope == "ssh":
+        _clean_collect_ssh(plan, root, filters)
+
+
+def _clean_collect_all(plan, args, root, filters, catalog, aliases,
+                       allowed_names, data_dir):
+    for sub in CLEAN_ALL_SCOPES:
+        unsupported = sorted(filters["present"] -
+                             CLEAN_SCOPE_FILTERS[sub])
+        if unsupported:
+            _clean_note(plan, f"skipped scope {sub}: filter(s) not "
+                              f"applicable: " +
+                              ", ".join(_clean_filter_name(n)
+                                        for n in unsupported))
+            continue
+        if sub == "ssh" and not getattr(args, "include_ssh_keys", False):
+            ssh_root = root / "cache" / "ssh"
+            if ssh_root.exists() or ssh_root.is_symlink():
+                _clean_skip(plan, ssh_root,
+                            "SSH keys preserved by default; pass "
+                            "--include-ssh-keys to remove")
+            continue
+        _clean_collect_scope(plan, sub, args, root, filters, catalog,
+                             aliases, allowed_names, data_dir)
+    plan["final_cleanup"].append(root / "cache")
+
+
+def _clean_remove_target(root, target):
+    root = Path(root).resolve()
+    target = Path(target)
+    ok, why = _clean_target_ok(root, target)
+    if not ok:
+        return "skipped", why, []
+    if not (target.exists() or target.is_symlink()):
+        return "missing", None, []
+    skipped = []
+    if target.is_symlink() or not target.is_dir():
+        try:
+            target.unlink()
+            return "removed", None, []
+        except OSError as e:
+            return "skipped", str(e), []
+
+    def rec(directory):
+        try:
+            entries = list(os.scandir(str(directory)))
+        except OSError as e:
+            skipped.append((Path(directory), str(e)))
+            return
+        for de in entries:
+            path = Path(de.path)
+            if path.is_symlink():
+                if not _clean_within(path, root):
+                    skipped.append((path,
+                                    "symlink escapes data directory"))
+                    continue
+                try:
+                    path.unlink()
+                except OSError as e:
+                    skipped.append((path, str(e)))
+                continue
+            try:
+                is_dir = de.is_dir(follow_symlinks=False)
+            except OSError as e:
+                skipped.append((path, str(e)))
+                continue
+            if is_dir:
+                rec(path)
+            else:
+                try:
+                    path.unlink()
+                except OSError as e:
+                    skipped.append((path, str(e)))
+        try:
+            directory.rmdir()
+        except OSError:
+            if directory.exists():
+                skipped.append((directory, "directory not empty"))
+
+    rec(target)
+    if target.exists() or target.is_symlink():
+        return "skipped", "incomplete: entries skipped", skipped
+    return "removed", None, skipped
+
+
+def _clean_prune_empty_parents(root, start, stop):
+    root = Path(root).resolve()
+    stop = Path(stop).resolve()
+    cur = Path(start)
+    while True:
+        try:
+            cur = cur.resolve(strict=False)
+        except OSError:
+            break
+        try:
+            rel = cur.relative_to(root)
+        except ValueError:
+            break
+        if not rel.parts:
+            break
+        try:
+            cur.relative_to(stop)
+        except ValueError:
+            break
+        if cur.is_symlink() or not cur.is_dir():
+            break
+        try:
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def _clean_emit_plan(plan, dry_run):
+    for note in plan["notes"]:
+        print(note)
+    for path, reason in plan["skipped"]:
+        print(f"skipped: {path} ({reason})")
+    if dry_run:
+        for entry in plan["entries"]:
+            print(f"would remove: {entry['path']} ({entry['reason']})")
+
+
+def _clean_apply_plan(root, plan):
+    removed = 0
+    extra_skipped = 0
+    known_skip_paths = {str(path) for path, _reason in plan["skipped"]}
+    for entry in plan["entries"]:
+        path = entry["path"]
+        if entry.get("lock_check") and _clean_lock_is_active(path):
+            print(f"skipped: {path} (active lock held by a live process)")
+            extra_skipped += 1
+            continue
+        status, detail, extra = _clean_remove_target(root, path)
+        if status == "removed":
+            removed += 1
+            print(f"removed: {path} ({entry['reason']})")
+            if entry.get("cleanup_root") is not None:
+                _clean_prune_empty_parents(root, path.parent,
+                                           entry["cleanup_root"])
+        elif status == "skipped":
+            print(f"skipped: {path} ({detail})")
+            extra_skipped += 1
+        for skipped_path, why in extra:
+            if str(skipped_path) in known_skip_paths:
+                continue
+            print(f"skipped: {skipped_path} ({why})")
+            extra_skipped += 1
+    for path in plan["final_cleanup"]:
+        ok, _why = _clean_target_ok(root, path)
+        if not ok:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+    return removed, extra_skipped
+
+
+def _clean_guard(scope, data_dir):
+    if scope in ("run", "all"):
+        guests = _clean_active_guests(data_dir)
+        if guests:
+            detail = ", ".join(f"{kernel} (pid {pid})"
+                               for kernel, pid, _entry in guests)
+            fail(f"cannot clean {scope}: detached guest(s) running: "
+                 f"{detail}; run 'stop <kernel>' first")
+    if scope != "temp":
+        active = _clean_active_locks(data_dir)
+        if active:
+            names = ", ".join(p.name for p in active)
+            fail(f"cannot clean {scope}: active harness lock(s): {names}; "
+                 f"wait for the other harness command to finish")
+
+
+def _clean_confirm(root, scope, plan):
+    if not plan["entries"]:
+        return
+    print(f"clean {scope}: would remove {len(plan['entries'])} "
+          f"entr{'y' if len(plan['entries']) == 1 else 'ies'} from {root}:")
+    for entry in plan["entries"]:
+        print(f"  {entry['path']} ({entry['reason']})")
+    sys.stdout.write("Proceed? [y/N] ")
+    sys.stdout.flush()
+    try:
+        answer = sys.stdin.readline()
+    except (OSError, EOFError):
+        answer = ""
+    if answer is None or answer.strip().lower() not in ("y", "yes"):
+        fail(f"aborted: clean {scope} not confirmed (pass --yes to skip "
+             f"the prompt)")
+
+
+def cmd_clean(args):
+    scope = args.scope
+    filters = _clean_parse_filters(args)
+    _clean_validate_scope_filters(scope, filters)
+    _clean_validate_flags(args, scope)
+    root = _clean_validate_data_root(args.data_dir)
+    if scope == "all" and not getattr(args, "yes", False) and \
+            not getattr(args, "dry_run", False):
+        fail("clean all requires --yes (explicit confirmation); pass --yes "
+             "to delete or --dry-run to preview")
+    _clean_guard(scope, root)
+    catalog, aliases = _clean_kernel_catalog(root)
+    allowed_names, _dirs = _clean_allowed_kernel_names(
+        filters, catalog, aliases)
+    plan = _clean_new_plan()
+    if scope == "all":
+        _clean_collect_all(plan, args, root, filters, catalog, aliases,
+                           allowed_names, root)
+    else:
+        _clean_collect_scope(plan, scope, args, root, filters, catalog,
+                             aliases, allowed_names, root)
+    dry_run = bool(getattr(args, "dry_run", False))
+    _clean_emit_plan(plan, dry_run)
+    if dry_run:
+        print(f"clean {scope} (dry-run): {len(plan['entries'])} would be "
+              f"removed, {len(plan['skipped'])} skipped")
+        return
+    if not getattr(args, "yes", False):
+        _clean_confirm(root, scope, plan)
+    removed, extra_skipped = _clean_apply_plan(root, plan)
+    skipped = len(plan["skipped"]) + extra_skipped
+    if removed == 0 and skipped == 0 and not plan["notes"]:
+        print(f"clean {scope}: nothing to remove")
+    else:
+        print(f"clean {scope}: {removed} removed, {skipped} skipped")
+
+def _pinned_kernel_names(data_dir):
+    names = set()
+    kroot = Path(data_dir) / "kernels"
+    if not kroot.is_dir():
+        return names
+    for d in sorted(kroot.iterdir()):
+        if not d.is_dir() or d.is_symlink():
+            continue
+        if not is_pinned_kernel(d):
+            continue
+        names.add(d.name)
+        try:
+            km = _load_manifest_file(d)
+        except HarnessError:
+            continue
+        for name in ([km.get("id"), km.get("canonical_id")] +
+                     list(km.get("legacy_ids") or [])):
+            if name:
+                names.add(str(name))
+    return names
 
 
 def _cmd_list(args):
@@ -8912,15 +10503,20 @@ def _cmd_list(args):
             fail("no kernels found for the requested filters")
         print("no kernels found")
         return
+    pinned_names = _pinned_kernel_names(data_dir)
     print(f"{'ID':56} {'LEGACY':28} {'VERSION':22} {'ARCH':5} "
           f"{'DISTRO':8} {'RELEASE':11} {'STREAM':9} {'IMAGE':44} "
-          f"{'SIZE':>8}")
+          f"{'SIZE':>8} {'PIN':3}")
     for c in cands:
         size = (c["image_size"] + c["headers_size"]) // (1024 * 1024)
         legacy = ",".join(c.get("legacy_ids") or []) or "-"
+        names = {c.get("id"), c.get("canonical_id"),
+                 *(c.get("legacy_ids") or [])}
+        pinned = any(str(name) in pinned_names for name in names if name)
         print(f"{c['id']:56} {legacy:28} {c['version']:22} "
               f"{c['arch']:5} {c['distro']:8} {c['release']:11} "
-              f"{c['stream']:9} {c['image_pkg']:44} {size:6}MB")
+              f"{c['stream']:9} {c['image_pkg']:44} {size:6}MB "
+              f"{'yes' if pinned else '-':3}")
 
 
 def resolve_pkg(suite, name, constraint, packages, want_version=None):
@@ -8941,6 +10537,25 @@ def cmd_list(args):
         return _cmd_list(args)
 
 
+def _pin_fetch_result(args, kernel_dir):
+    if not getattr(args, "pin", False) or kernel_dir is None:
+        return None
+    kernel_dir = Path(kernel_dir)
+    if not kernel_dir.is_dir():
+        return None
+    try:
+        info, changed = pin_kernel_dir(
+            kernel_dir, reason=getattr(args, "pin_reason", None),
+            update=True)
+    except OSError as e:
+        fail(f"cannot pin {kernel_dir}: {e}")
+    reason = info.get("reason") if isinstance(info, dict) else None
+    extra = f" (reason: {reason})" if reason is not None else ""
+    action = "pinned" if changed else "already pinned"
+    print(f"{action}: {kernel_dir}{extra}")
+    return info
+
+
 def _cmd_fetch(args):
     data_dir = args.data_dir
     explicit_id = getattr(args, "id", None)
@@ -8954,7 +10569,8 @@ def _cmd_fetch(args):
                 local_ref = ref
                 if not refresh:
                     print(f"already fetched: {ref.dir}")
-                    return
+                    _pin_fetch_result(args, ref.dir)
+                    return ref.dir
         except HarnessError:
             pass
     try:
@@ -8963,10 +10579,11 @@ def _cmd_fetch(args):
     except HarnessError as e:
         if local_ref is not None and "not found" in str(e):
             print(f"already fetched: {local_ref.dir}")
-            return
+            _pin_fetch_result(args, local_ref.dir)
+            return local_ref.dir
         raise
     try:
-        return adapter.fetch(args, data_dir, cand, packages, meta)
+        result = adapter.fetch(args, data_dir, cand, packages, meta)
     except HarnessError:
         identity = Identity(cand["distro"], cand["release"],
                            cand["stream"], cand["arch"])
@@ -8976,11 +10593,43 @@ def _cmd_fetch(args):
             print(f"note: previous extraction for {identity} preserved: "
                   f"{', '.join(existing)}", file=sys.stderr)
         raise
+    _pin_fetch_result(args, result)
+    return result
 
 
 def cmd_fetch(args):
     with refresh_session():
         return _cmd_fetch(args)
+
+
+def cmd_pin(args):
+    data_dir = args.data_dir
+    ref = resolve_kernel(data_dir, args.kernel)
+    reason = getattr(args, "reason", None)
+    try:
+        info, changed = pin_kernel_dir(
+            ref.dir, reason=reason, update=reason is not None)
+    except OSError as e:
+        fail(f"cannot pin {ref.dir}: {e}")
+    shown_reason = info.get("reason") if isinstance(info, dict) else None
+    suffix = f" (reason: {shown_reason})" if shown_reason is not None else ""
+    if changed:
+        print(f"pinned: {ref.dir}{suffix}")
+    else:
+        print(f"already pinned: {ref.dir}{suffix}")
+
+
+def cmd_unpin(args):
+    data_dir = args.data_dir
+    ref = resolve_kernel(data_dir, args.kernel)
+    try:
+        removed = unpin_kernel_dir(ref.dir)
+    except OSError as e:
+        fail(f"cannot unpin {ref.dir}: {e}")
+    if removed:
+        print(f"unpinned: {ref.dir}")
+    else:
+        print(f"not pinned: {ref.dir}")
 
 
 def _looks_like_openzfs_repo(path):
@@ -14252,8 +15901,29 @@ def main():
     pf.add_argument("--name", help="kernel suffix/token, e.g. 7.4")
     pf.add_argument("--refresh", action="store_true")
     pf.add_argument("--force", action="store_true")
-    pf.add_argument("--keep-debs", action="store_true")
+    pf.add_argument("--keep-debs", "--keep-packages", dest="keep_debs",
+                    action="store_true",
+                    help="retain downloaded package files (DEBs/RPMs) in "
+                         "cache/pkgs")
+    pf.add_argument("--pin", action="store_true",
+                    help="pin the fetched or reused extraction with a "
+                         ".pinned marker")
+    pf.add_argument("--pin-reason", metavar="TEXT",
+                    help="optional reason recorded with --pin")
     pf.set_defaults(func=cmd_fetch)
+
+    ppin = sub.add_parser("pin",
+                          help="pin an extracted kernel (exempt from "
+                               "replacement, prune and clean)")
+    add_common(ppin)
+    ppin.add_argument("kernel")
+    ppin.add_argument("--reason", help="optional reason stored in .pinned")
+    ppin.set_defaults(func=cmd_pin)
+
+    pun = sub.add_parser("unpin", help="remove a kernel pin marker")
+    add_common(pun)
+    pun.add_argument("kernel")
+    pun.set_defaults(func=cmd_unpin)
 
     pp = sub.add_parser(
         "prune",
@@ -14273,7 +15943,60 @@ def main():
     pp.add_argument("--stale-age", type=float, default=PRUNE_STALE_AGE,
                     help=f"minimum age in seconds for temp/partial cleanup "
                          f"(default {PRUNE_STALE_AGE})")
+    pp.add_argument("--unpublished", action="store_true",
+                    help="also remove unpinned extracted kernels whose "
+                         "identity is no longer published by its source")
+    pp.add_argument("--offline", action="store_true",
+                    help="with --unpublished: use only cached indexes, "
+                         "never network; missing caches skip removals")
+    pp.add_argument("--include-pinned", action="store_true",
+                    help="allow pruning pinned extractions (default: "
+                         "pinned kernels are preserved)")
+    pp.add_argument("--refresh", action="store_true",
+                    help="with --unpublished (online): bypass index TTL")
     pp.set_defaults(func=cmd_prune)
+
+    pc = sub.add_parser(
+        "clean",
+        help="delete selected runtime data categories safely "
+             "(logs/builds/kernels/packages/images/indexes/temp/userland/"
+             "run/share/ssh/all)")
+    add_common(pc)
+    pc.add_argument("scope", choices=CLEAN_SCOPES,
+                    help="runtime category to clean")
+    pc.add_argument("--dry-run", action="store_true",
+                    help="report planned removals/skips without deleting")
+    pc.add_argument("--yes", "-y", action="store_true",
+                    help="confirm deletion without prompting (required for "
+                         "clean all)")
+    pc.add_argument("--include-pinned", action="store_true",
+                    help="also remove pinned kernels (kernels/all)")
+    pc.add_argument("--include-ssh-keys", action="store_true",
+                    help="also remove cache/ssh keys in clean all (clean ssh "
+                         "already removes them)")
+    pc.add_argument("--distro", action="append",
+                    help="limit entries by distribution (repeatable)")
+    pc.add_argument("--release", action="append",
+                    help="limit entries by release/suite base (repeatable)")
+    pc.add_argument("--stream", action="append",
+                    help="limit entries by stream (repeatable)")
+    pc.add_argument("--flavor", action="append",
+                    help="limit entries by manifest flavor metadata if "
+                         "present (case-insensitive; missing flavor is "
+                         "treated as generic; repeatable)")
+    pc.add_argument("--arch", action="append",
+                    help="limit entries by architecture (repeatable)")
+    pc.add_argument("--kernel", action="append", metavar="ID",
+                    help="limit logs/builds/kernels/run to a canonical, "
+                         "legacy or custom kernel ID (repeatable; aliases "
+                         "match)")
+    pc.add_argument("--label", action="append",
+                    help="limit logs/builds/userland to a build/export "
+                         "label (repeatable)")
+    pc.add_argument("--older-than", metavar="DURATION", default=None,
+                    help="only remove entries whose own mtime is older than "
+                         "DURATION (seconds or s/m/h/d/w suffix, e.g. 7d)")
+    pc.set_defaults(func=cmd_clean)
 
     pb = sub.add_parser("build", help="build modules for a kernel")
     add_common(pb)

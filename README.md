@@ -38,7 +38,8 @@ The harness source and documentation are licensed GPL-2.0-or-later; see
 
 | Path | Purpose |
 |---|---|
-| `<repo>/kernel-harness.py` | Fetch/list/prune/build/test/shell/run/userland/qga/stop CLI |
+| `<repo>/kernel-harness.py` | Fetch/list/pin/unpin/prune/clean/build/test/shell/run/userland/qga/stop CLI |
+| `<repo>/tests/` | Stdlib-only fixture tests for clean, pinning and prune (temp data dirs; no real data changes) |
 | `<repo>/data/` | Default data directory (override with `--data-dir` or `KERNEL_HARNESS_DIR`) |
 | `<repo>/harness.local.json` | Optional ignored local config, e.g. `{"test_payload": "/abs/path/init.c", "source_repo": "/path/to/zfs"}` |
 | external test payload (`init.c`) | OpenZFS-specific affinity payload kept outside the repo (in the OpenZFS tree at `.meta/workflow/kernel-harness/init.c`); compiled as `/test/hb-affinity` |
@@ -61,7 +62,7 @@ cache/
   index/<suite>.json                              legacy Debian amd64 index
   meta/<distro>/<release>/<arch>/...              raw Release/Packages/repomd/primary/pockets and keys
   meta/<distro>/series.json|releases.json|bodhi.json  discovery caches
-  pkgs/<distro>/<release>/<arch>/<filename>       package cache (transient; kept with --keep-debs)
+  pkgs/<distro>/<release>/<arch>/<filename>       package cache (transient; kept with --keep-debs/--keep-packages)
   tmp/                                            atomic staging (cleaned on failure)
   locks/                                          fcntl.flock lock files
   boot-images/<safe>.img + .json                  derived normalized arm64 boot images + metadata
@@ -75,6 +76,7 @@ kernels/<id>/
   root/                                           extracted package payload
   vmlinuz -> ...                                  kernel image (or link to in-root path)
   manifest.json                                   normalized manifest (schema 2; legacy schemas readable)
+  .pinned                                         optional pin sidecar JSON (manifest is never rewritten)
   boot-modules/                                   guest module closure + modules.dep + manifest.json
 build/<id>/<label>/
   modules/{spl.ko,zfs.ko}                         built modules
@@ -92,7 +94,7 @@ Existing Debian directories such as `kernels/trixie-6.12.117+deb13` and their
 
 Cache size is small relative to VM images, but multi-distro/multi-arch kernels
 and packages add up; use `prune` for cache hygiene and see
-[Cleanup / reset](#cleanup--reset) for safe targeted cleanup.
+[Clean](#clean) for safe targeted cleanup.
 
 ## Requirements on the host
 
@@ -297,21 +299,35 @@ $K fetch --id ubuntu-24.04-ga-arm64-6.8.0-163-generic
 $K fetch --id debian-trixie-default-amd64-6.12.117+deb13 --force
 $K fetch --distro fedora --release 44 --arch amd64 --refresh
 $K fetch --distro ubuntu --release 24.04 --stream ga --arch amd64 --keep-debs
+$K fetch --distro ubuntu --release 24.04 --stream ga --arch amd64 --keep-packages
+
+# Pin on successful fetch/reuse (optional --pin-reason recorded in .pinned)
+$K fetch --id debian-trixie-default-amd64-6.12.117+deb13 --pin \
+  --pin-reason keep-for-regression
+$K pin trixie-6.12.117+deb13 --reason old-version
+$K unpin trixie-6.12.117+deb13
 ```
 
 `list` columns are `ID`, `LEGACY`, `VERSION`, `ARCH`, `DISTRO`, `RELEASE`,
-`STREAM`, `IMAGE`, `SIZE`. Debian lists available suffixes (canonical IDs plus
-legacy aliases); Ubuntu lists newest per stream; Fedora/RHEL-family indexes
-retain all kernel versions so historical versions can be listed and pinned with
-`--id` (output can be long for large RPM repositories). Filters: `--distro`,
+`STREAM`, `IMAGE`, `SIZE`, `PIN`; `PIN` is `yes` when a matching extracted
+kernel directory is pinned (canonical, legacy or matching alias) and `-`
+otherwise. Debian lists available suffixes (canonical IDs plus legacy
+aliases); Ubuntu lists newest per stream; Fedora/RHEL-family indexes retain all
+kernel versions so historical versions can be listed and pinned with `--id`
+(output can be long for large RPM repositories). Filters: `--distro`,
 `--release` (numeric/codename aliases for Ubuntu), `--stream`, `--arch`,
 `--suite` (Debian compatibility), `--grep` (regex over ID/fields).
 
 `fetch` resolves the newest published candidate for the selected identity, or
-pins an exact `--id`; `--latest` and `--name` remain accepted for compatibility.
-Without a resolvable target it fails with an actionable error. Only kernel image,
-headers/common headers/kbuild/devel, and small base/meta packages are downloaded
-for a fetch (module packages are metadata-only until boot closure needs them).
+pins an exact `--id`; `--latest` and `--name` remain accepted for
+compatibility. `--pin` writes the pin marker whether the extraction was newly
+fetched or reused; `--pin-reason TEXT` stores an optional reason. `--keep-debs`
+and its documented alias `--keep-packages` retain downloaded package files
+(DEBs/RPMs) in `cache/pkgs/<distro>/<release>/<arch>/`; without either flag,
+files are removed after successful extraction. Without a resolvable target it
+fails with an actionable error. Only kernel image, headers/common
+headers/kbuild/devel, and small base/meta packages are downloaded for a fetch
+(module packages are metadata-only until boot closure needs them).
 Size examples observed: Debian trixie amd64 119 MiB; Ubuntu GA amd64 31 MiB;
 Fedora 44 amd64 81 MiB; AlmaLinux 9 amd64 38 MiB; RockyLinux 9 amd64 38 MiB.
 
@@ -379,6 +395,34 @@ Build behavior and options:
   `sanitized_config`, `tool_runtime`, `host_tools`, `btf`, `objtool`,
   `build_inputs`, artifact hashes and timestamps.
 
+### Pin and unpin
+
+Pin state is a sidecar `kernels/<id>/.pinned` JSON file
+(`{"schema":1,"pinned":true,"pinned_at":...,"pinned_at_iso":...,"reason":...}`),
+written atomically; legacy/custom `manifest.json` files are never rewritten.
+`pin <kernel>` and `unpin <kernel>` accept canonical IDs, legacy Debian aliases
+and custom IDs, are idempotent (`already pinned:` / `not pinned:`), and fail
+clearly for an unknown kernel. `fetch --pin` (with optional `--pin-reason`)
+pins the fetched or reused extraction. `list` shows the `PIN` column.
+
+Pinned extractions are protected by default:
+
+- newer same-identity fetches/replacement keep a pinned previous extraction
+  alongside the new one (unpinned superseded extractions are still removed);
+- duplicate `prune` skips pinned entries (even when a newer unpinned entry is
+  kept);
+- `prune --unpublished` and `clean kernels` / `clean all` skip pinned kernels
+  unless `--include-pinned` is passed;
+- `fetch --force` atomically replacing an already pinned extraction preserves
+  its `.pinned` marker; `--force --pin` pins/updates it.
+
+`--keep-debs`/`--keep-packages` and pinning are the explicit old-version
+retention mechanisms: `fetch --id <ID>` reuses an existing extraction offline
+when present, but the harness keeps no automatic package archive or hidden
+version history. If upstream removes a package and neither a pinned extraction
+nor retained package copy exists, `fetch --id` reports a clear unavailable
+error; it does not invent old packages.
+
 ### Prune
 
 ```sh
@@ -387,6 +431,12 @@ $K prune --dry-run
 $K prune --distro rhel --release 9 --arch amd64 --dry-run
 $K prune --stale-age 3600
 $K prune --distro debian --stream backports
+
+# Unpublished identities from cached indexes (no network) or live/current
+# indexes (TTL refresh); report first
+$K prune --unpublished --offline --dry-run
+$K prune --unpublished --distro debian --release trixie --arch amd64 --dry-run
+$K prune --unpublished --include-pinned
 ```
 
 `prune` removes:
@@ -398,12 +448,35 @@ $K prune --distro debian --stream backports
   and discovery caches under `cache/index`/`cache/meta`;
 - older or duplicate extracted kernels for the same identity (keeping the
   newest by distro version ordering and preferring canonical directories for
-  equal versions).
+  equal versions), skipping pinned extractions unless `--include-pinned` is
+  given.
 
-It **never** removes the sole current extraction for an identity, custom
-kernels, or `build/`, `logs/`, `userland/` trees. It reports every removal,
-supports `--dry-run`, and is idempotent (`prune: nothing to remove`). Optional
-removal of unpublished identities is not implemented.
+`prune --unpublished` adds identity-based removal: it groups selected extracted
+kernels by identity `(distro, release, stream, arch)` filtered by `--distro`,
+`--release`, `--stream`, `--arch`, loads the current index for each identity
+using the adapters and normal 24 h TTL (or `--refresh` to bypass TTL), computes
+the published candidates, and removes unpinned, non-custom extractions whose
+identity/canonical ID/suffix/kernel release is no longer published. It reports
+every removal and every skipped source/kernel. **Safety:** a source whose index
+cannot be loaded (network error, missing/corrupt cache, offline with no cached
+index, unavailable release/stream) is reported as
+`skipped: source ... unavailable/unverified` and all kernels depending on that
+source are preserved; failure is never treated as “unpublished”. A successfully
+loaded source with zero published candidates *is* distinguished from an
+unverifiable source and removes unpinned extractions. `--offline` uses only
+cached indexes/metadata without any network access (missing caches produce
+warnings/skips, never removals) and is accepted only with `--unpublished`
+(and cannot be combined with `--refresh`). `--include-pinned` permits removing
+pinned unpublished extractions; without it pinned kernels are skipped and
+reported. This is identity-based cache hygiene, not an old-version archive:
+upstream-removed old versions remain unavailable unless pinned or retained via
+`--keep-debs`/`--keep-packages`.
+
+`prune` (with or without `--unpublished`) **never** removes custom kernels
+(except `clean kernels`/`clean all`, which explicitly target kernel
+extractions), pinned kernels unless `--include-pinned`, or `build/`, `logs/`,
+`userland/` trees. It reports every removal and skipped source/entry, supports
+`--dry-run`, and is idempotent (`prune: nothing to remove`).
 
 ### Guest modes: test, run, shell, qga, stop
 
@@ -615,7 +688,10 @@ deferred); an explicit `--share <dir>` can still be passed.
   the per-identity lock. Old same-identity extractions (including legacy Debian
   IDs and duplicate physical aliases) are moved aside and removed only after
   successful install; a failed install restores the previous extraction.
-  `build/`, `logs/`, `userland/` and custom kernels are never removed.
+  Pinned previous extractions are skipped by cleanup and coexist with the new
+  extraction; a `.pinned` marker on an atomically replaced target is preserved.
+  `build/`, `logs/`, `userland/` and custom kernels are never removed by
+  replacement.
 - **Failure safety:** network errors, HTTP 404/5xx, timeouts, checksum
   mismatches, missing packages, invalid archives/extraction failures, artifact
   validation failures, manifest write failures and lock timeouts leave the
@@ -626,15 +702,25 @@ deferred); an explicit `--share <dir>` can still be passed.
 - **`--force`:** bypasses reuse and re-runs download verification and extraction;
   cached package bytes are reused only when their checksums still match. Useful
   for re-extracting after local cache/manual changes. Replaces atomically.
-- **`--keep-debs`:** retains downloaded package files (DEBs/RPMs) in
-  `cache/pkgs/<distro>/<release>/<arch>/`; without it, files are removed after
-  successful extraction.
+- **`--keep-debs` / `--keep-packages`:** retain downloaded package files
+  (DEBs/RPMs) in `cache/pkgs/<distro>/<release>/<arch>/`; without either flag,
+  files are removed after successful extraction. `--keep-packages` is an alias
+  with identical semantics.
+- **Pinning:** `kernels/<id>/.pinned` protects an extraction from replacement
+  cleanup, duplicate/unpublished `prune`, `clean kernels` and `clean all`
+  unless `--include-pinned` is explicitly passed; `clean all` also preserves
+  `cache/ssh` unless `--include-ssh-keys` is passed. See [Pin and
+  unpin](#pin-and-unpin) and [Clean](#clean).
 - **Legacy alias replacement:** when a newer fetch targets an identity whose
   existing extraction is a legacy Debian directory, the new canonical directory
   is installed and the old legacy extraction is deleted after success; existing
   `build/<legacy-id>/<label>/` and logs/userland remain usable.
-- **`prune`:** see [Prune](#prune); never removes current sole/custom/build/log/
-  userland data; supports filters and dry-run; no unpublished-identity removal.
+- **`prune`:** see [Prune](#prune); never removes sole current/custom/build/
+  log/userland data or pinned kernels unless `--include-pinned`; supports
+  filters, `--dry-run`, duplicate extraction pruning and optional
+  `--unpublished` (online/`--offline`).
+- **`clean`:** see [Clean](#clean); deliberate category deletion with
+  confirmation, `--dry-run`, filters, path-safety and active-operation guards.
 - **Locking/concurrency:** `fcntl.flock` exclusive locks under `cache/locks/`
   protect per-source metadata/index refresh, per-identity fetch/install/prune and
   per-package cache writes. Wait messages are printed; timeout is configurable
@@ -786,6 +872,16 @@ unchanged):
   `--keep-debs` retained packages; `prune` dry-run/filter/duplicate/stale temp/
   expired index/non-removal/idempotence; lock timeout error and concurrent
   same-identity fetch serialization.
+- **Clean/pin/unpublished prune (Phase B fixture/temp tests):** 23 stdlib tests
+  run with `python3 -B -m unittest discover -s tests -v` in temp data dirs:
+  every `clean` scope dry-run/prompt/actual, filters/`--older-than`, custom and
+  pinned behavior, `clean all` SSH-key/pin flag combinations, escaping-symlink
+  and dangerous-root safety, active-guest/held-lock refusal, PID/lock-safe
+  `clean temp`, `pin`/`unpin`/`fetch --pin`/`--keep-packages` alias and atomic
+  marker preservation, pinned replacement/duplicate coexistence, and
+  `prune --unpublished` online-cache/offline/stale-cache/missing/corrupt/
+  unavailable/zero-candidate behavior. Real data inventory hash was unchanged
+  by read-only fetch-reuse and manifest-path checks.
 - **Arm64 live builds/boots (follow-up after installing arm64 prerequisites):**
   using temp data dir `/tmp/kernel-harness-arm64-live/data` and
   `--ref cpu-isolation --no-debug --jobs 4`:
@@ -857,12 +953,17 @@ Blocked/skipped and explicit limitations:
   dbg packages); builds do not require symbols, and placeholder files are
   recorded. Ubuntu `System.map` is shipped by the modules package and not
   extracted during normal fetch (metadata recorded; not required for build).
-- **Prune does not remove unpublished identities** (optional feature not
-  implemented); it handles stale temp/index/meta and duplicate/superseded
-  extractions only.
-- **Version pinning** requires the old version to remain in the repository
-  index (or already be extracted/cached); replacement/prune can remove old
-  extractions while preserving builds/logs/userland.
+- **Prune --unpublished is identity-based, not an archive:** an old version
+  removed upstream is only reproducible if it is pinned or its package files
+  are retained (`--keep-debs`/`--keep-packages`), or still present as an
+  existing extraction when fetched offline by `--id`. Unverifiable/offline
+  sources are skipped, never assumed unpublished.
+- **Clean filters/archives:** `clean` removes selected runtime data categories
+  only (never repo source, tests, recipes, `.git`, `harness.local.json` or
+  unknown files under `data/`); `clean kernels`/`clean all` remove custom
+  extractions as explicitly requested kernel data, while pinned kernels and
+  SSH keys are preserved by default (`--include-pinned`/`--include-ssh-keys`
+  explicitly override). See [Clean](#clean).
 - **Historical RPM lists:** Fedora/AlmaLinux/RockyLinux indexes retain all kernel
   versions for `--id` pinning, so `list` output can be long; target `--release`,
   `--arch` and `--grep` to narrow it.
@@ -892,24 +993,87 @@ for id in \
 done
 ```
 
-## Cleanup / reset
+## Clean
 
-`prune --dry-run` first is safer than deleting whole directories when existing
-builds/logs/userland are still wanted. Granular cleanup (`clean` subcommand,
-`prune --unpublished`, pinning) is planned for the next phase; it is not
-available yet. Until then, reset only specific runtime subdirectories under
-`data/` after inspecting them, for example:
+Use `clean` instead of `rm -rf` of data directories. All scopes accept
+`--dry-run` (report planned removals/skips without deleting and no
+confirmation), `--yes` (skip confirmation), `--distro`, `--release`,
+`--stream`, `--flavor`, `--arch`, `--kernel`, `--label` and `--older-than`
+(where relevant; see below). Without `--yes`, a non-dry-run scope prints the
+plan and prompts `Proceed? [y/N]`; an answer other than `y`/`yes`, EOF or a
+non-interactive abort leaves everything untouched and exits nonzero. `clean
+all` requires explicit `--yes` (or `--dry-run`); it never prompts and fails
+safely without `--yes`.
 
 ```sh
 K=~/workspace/vm/kernel-harness/kernel-harness.py
-D=~/workspace/vm/kernel-harness/data
-$K prune --dry-run
-rm -rf "$D/cache/index" "$D/cache/meta" "$D/cache/tmp"   # cached indexes/meta/staging
-rm -rf "$D/logs"                                         # boot logs
-# Remove specific unwanted kernels/builds explicitly, e.g.:
-# rm -rf "$D/kernels/<id>" "$D/build/<id>/<label>"
+$K clean logs --dry-run
+$K clean logs --yes --older-than 7d
+$K clean builds --yes --kernel trixie-6.12.117+deb13 --label patched
+$K clean kernels --yes --distro debian --arch arm64
+$K clean kernels --yes --include-pinned
+$K clean packages --yes
+$K clean images --yes --arch arm64
+$K clean indexes --yes --distro debian --release bookworm
+$K clean temp --yes
+$K clean userland --yes --label patched
+$K clean run --yes
+$K clean share --yes
+$K clean ssh --yes
+$K clean all --dry-run
+$K clean all --yes
+$K clean all --yes --include-pinned --include-ssh-keys
 ```
 
-Never delete the repository root or `data/cache/ssh` (SSH keys) unless you
-intend to lose them. Runtime data must stay under `data/` and outside git; do
-not put fetched kernels or build trees in the repo root.
+| Scope | Removes (known paths only) | Notes |
+|---|---|---|
+| `logs` | `logs/` contents and directory | Serial/QEMU logs; filters kernel/label/identity/flavor/older-than. |
+| `builds` | `build/` label directories/contents and empty build dirs | Never deletes kernels; filters kernel/label/identity/flavor/older-than. |
+| `kernels` | `kernels/<id>` extraction dirs (root, vmlinuz, manifest, boot-modules) | Pinned kernels skipped unless `--include-pinned`; custom extractions are kernels and are removed when selected; builds/logs/userland preserved. |
+| `packages` | `cache/pkgs/`, legacy `cache/debs/`, `.part` package partials | Downloaded packages only; filters distro/release/arch/older-than. |
+| `images` | Derived/cache images: `cache/{init,init.stamp,busybox,dropbear,qga,rootfs,rootfs.stamp}`, `cache/arm64/...` equivalents, `cache/boot-images/`, `cache/tool-libs/` | Never kernels/builds/indexes/meta/packages/SSH/locks; `--arch` selects arch-specific cache entries (`boot-images` is arm64-derived; shared `tool-libs` is removed only when no `--arch` filter is given); older-than uses each known path’s own mtime. |
+| `indexes` | `cache/index/`, `cache/meta/` | Forces metadata refresh next time; filters distro/release/stream/arch/older-than. |
+| `temp` | `cache/tmp/` entries, `.part`/temporary files, unlocked stale lock files in `cache/locks/` | PID/lock safe: entries encoding a live PID or held by an active `fcntl.flock` lock are skipped and reported; active temp/locks are never removed. |
+| `userland` | `userland/` export labels/dir | Filters label/older-than. |
+| `run` | `run/` state JSON and QGA/QMP sockets | Refuses if any detached guest state has a live PID (`stop` first). |
+| `share` | `share/` fallback 9p directory | Explicit scope; prints a warning that non-harness files may exist. |
+| `ssh` | `cache/ssh/` harness SSH keys | Explicit opt-in; also removable via `clean all --include-ssh-keys`. |
+| `all` | All runtime categories below `data/` (`logs`, `build`, `kernels`, `cache/pkgs`, `cache/debs`, `cache/index`, `cache/meta`, derived images, `cache/tmp`, unlocked locks, `userland`, `run`, `share`, selected `ssh`) | Preserves pinned kernels and `cache/ssh` by default; `--include-pinned` removes pinned kernels, `--include-ssh-keys` removes SSH keys (either or both may be passed); refuses active guests/locks; requires `--yes`; known-path deletion only (unknown files under `data/` are left). |
+
+### `clean` filter and safety semantics
+
+- **`--distro`, `--release`, `--stream`, `--arch`:** repeatable exact matches
+  (case-insensitive) against manifest identity for `kernels`/`logs`/`builds`,
+  against path identities for `packages`/`indexes`, and `--arch` for `images`.
+  `--arch` accepts canonical amd64/arm64 aliases and invalid values fail
+  clearly. Unsupported filter/scope combinations fail rather than silently
+  ignoring the filter (for `clean all`, unsupported combinations skip that
+  scope with a reported note).
+- **`--flavor` (kernels/logs/builds):** matches manifest `flavor` metadata
+  case-insensitively; a missing/empty flavor is treated as `generic` and does
+  not fail (future flavors are accepted as opaque names).
+- **`--kernel ID` (logs/builds/kernels/run):** repeatable canonical, legacy or
+  custom ID/alias; resolved through extracted manifests/aliases, and logs/build
+  directory names match directly as a kernel-prefix fallback when the kernel
+  directory is gone.
+- **`--label LABEL` (logs/builds/userland):** repeatable exact build/export
+  label match; for logs the label portion after the kernel prefix is matched
+  (`<label>.log` or `<label>-...`).
+- **`--older-than DURATION`:** selects only entries whose own `lstat` mtime is
+  older than the duration; accepts seconds or `s`/`m`/`h`/`d`/`w` suffixes
+  (for example `3600`, `24h`, `7d`). Applies to individual log files, build
+  label dirs, kernel extraction dirs, package files, known image paths, index/
+  meta entries, temp/partial/lock entries, userland labels, run files and
+  share/ssh entries as applicable; directories are not scanned recursively for
+  a newer/older file decision.
+- **Safety:** every target is verified to be inside the configured data dir.
+  Dangerous data roots (`/`, `/home`, home directories, repo/source roots,
+  ancestors of the repo, repo source paths, `.git`/`harness.py`/OpenZFS-like
+  roots) are refused. Symlinks are never followed out of the data dir:
+  escaping symlinks/targets are skipped and reported, and internal symlinks are
+  unlinked without following. `clean` refuses when a detached guest is alive
+  (`run`/`all`) or when active harness lock files are held (all scopes except
+  `temp`, which skips active locks/temp and reports them). It reports every
+  removed path, planned path (dry-run), and skipped path/reason, handles missing
+  categories gracefully, and never touches repo source/docs/README/LICENSE/tests/
+  recipes/`.git`/`harness.local.json` or unknown runtime files.
