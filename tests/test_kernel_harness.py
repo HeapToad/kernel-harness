@@ -119,18 +119,21 @@ class HarnessTestBase(unittest.TestCase):
             manifest["schema"] = 1
         else:
             manifest["schema"] = 2
+            flavor_value = flavor or "generic"
             if not custom:
                 manifest["canonical_id"] = (
                     canonical_id or
-                    f"{distro}-{release}-{stream}-{arch}-{suffix}")
+                    f"{distro}-{release}-{stream}-{flavor_value}-{arch}-"
+                    f"{suffix}")
                 manifest["legacy_ids"] = list(legacy_ids or [])
             manifest.update({
                 "distro": distro,
                 "release": release,
                 "stream": stream,
+                "flavor": flavor_value,
                 "arch": arch,
                 "distro_arch": arch,
-                "identity": [distro, release, stream, arch],
+                "identity": [distro, release, stream, flavor_value, arch],
             })
             if flavor is not None:
                 manifest["flavor"] = flavor
@@ -775,7 +778,8 @@ class HarnessTestBase(unittest.TestCase):
         new = self.make_kernel(
             "debian-trixie-default-amd64-6.12.2-1", suffix="6.12.2-1",
             version="6.12.2-1", release="trixie")
-        identity = mod.Identity("debian", "trixie", "default", "amd64")
+        identity = mod.Identity("debian", "trixie", "default", "generic",
+                                "amd64")
         removed = mod.cleanup_previous_identity_extractions(
             self.data, identity, new.name)
         self.assertNotIn(pinned, removed)
@@ -955,7 +959,8 @@ class HarnessTestBase(unittest.TestCase):
         lines = [l for l in proc.stdout.splitlines() if l.strip()]
         self.assertTrue(lines[0].rstrip().endswith("PIN"))
         row = next(l for l in lines if
-                   "debian-trixie-default-amd64-6.12.1-1" in l)
+                   "debian-trixie-default-generic-amd64-6.12.1-1" in l)
+        self.assertIn("debian-trixie-default-amd64-6.12.1-1", row)
         self.assertTrue(row.rstrip().endswith("-"))
         proc = self.run_kh("pin", "trixie-6.12.1-1")
         self.assert_rc(proc, 0)
@@ -963,7 +968,7 @@ class HarnessTestBase(unittest.TestCase):
                            "trixie", "--arch", "amd64")
         self.assert_rc(proc, 0)
         row = next(l for l in proc.stdout.splitlines() if
-                   "debian-trixie-default-amd64-6.12.1-1" in l)
+                   "debian-trixie-default-generic-amd64-6.12.1-1" in l)
         self.assertTrue(row.rstrip().endswith("yes"), row)
 
 

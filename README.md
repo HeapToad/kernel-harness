@@ -9,10 +9,12 @@ those headers on the host, and boots the kernel with a tiny generated initramfs
 in QEMU. Recipes are drop-in JSON manifests under `recipes/<name>/`; this
 repository ships an OpenZFS recipe (`recipes/openzfs/recipe.json`) and a
 minimal generic `kbuild` example (`recipes/example-kbuild/`). It supports
-**amd64** and **arm64** as first-class canonical architectures for kernel
-acquisition, module builds and guest boot tests. Debian behavior, cached
-kernels, build labels and custom kernels from earlier versions remain usable
-through legacy aliases.
+**amd64** and **arm64** as first-class canonical architectures and first-class
+per-distro kernel **flavors** (`generic` default, plus RT/realtime, cloud,
+lowlatency, debug, unsigned, vendor, edge and page-size flavors where
+published) for kernel acquisition, module builds and guest boot tests.
+Debian behavior, cached kernels, build labels and custom kernels from earlier
+versions remain usable through legacy aliases.
 
 Supported sources: Debian, Ubuntu, Fedora, AlmaLinux, RockyLinux, and optional
 RHEL proper through an explicitly configured repository. See
@@ -44,7 +46,7 @@ The harness source and documentation are licensed GPL-2.0-or-later; see
 |---|---|
 | `<repo>/kernel-harness.py` | Fetch/list/pin/unpin/prune/clean/recipe/build/test/shell/run/userland/qga/stop CLI |
 | `<repo>/recipes/` | Drop-in recipe directories (`recipes/openzfs/`, generic `recipes/example-kbuild/`); all project-specific build/module/test/userland glue lives here |
-| `<repo>/tests/` | Stdlib-only fixture tests for clean, pinning, prune and recipes (temp data dirs; no real data changes) |
+| `<repo>/tests/` | Stdlib-only fixture tests for clean, pinning, prune, recipes and flavors (temp data dirs; no real data changes) |
 | `<repo>/data/` | Default data directory (override with `--data-dir` or `KERNEL_HARNESS_DIR`) |
 | `<repo>/harness.local.json` | Optional ignored local config, e.g. `{"test_payload": "/abs/path/init.c", "source_repo": "/path/to/zfs", "default_recipe": "openzfs"}` |
 | external test payload | Optional C source kept outside the repo (for OpenZFS: `.meta/workflow/kernel-harness/init.c`); compiled as `/test/payload` |
@@ -154,25 +156,98 @@ Environment variables:
 
 ## Supported sources
 
-| Distro | Releases | Streams | Canonical arches | Discovery / repositories | Kernel packages | Notes |
+Identities include a kernel flavor (see [Kernel IDs and legacy
+aliases](#kernel-ids-and-legacy-aliases)). `list` enumerates all published
+supported flavors by default and accepts `--flavor FLAVOR` (repeatable) to
+filter; `fetch` defaults to `generic` when `--flavor` is omitted. Unavailable
+or unsupported flavors fail with an explicit, actionable error (for example
+"flavor 'rt' is not available ...", "missing headers package ...", or
+"only debug-symbol packages ... debuginfo is not a bootable kernel") instead
+of silently excluding packages.
+
+| Distro | Releases | Streams | Canonical arches | Discovery / repositories | Kernel packages and flavors | Notes |
 |---|---|---|---|---|---|---|
-| Debian | `trixie`, `trixie-backports`, `forky`, `sid`, `experimental`, `bookworm`, `bullseye` (archive); `bookworm-backports`/`bullseye-backports` usable via `--suite` | `default` (release suites), `backports` (`*-backports`) | `amd64`, `arm64` | `https://deb.debian.org/debian` and `https://archive.debian.org/debian`; `dists/<suite>/main/binary-<arch>/Packages.xz`; `InRelease`/`Release` | `linux-image-*` (old style) or split `linux-binary-*`/`linux-base-*`/`linux-modules-*` plus `linux-headers-*` arch/common, `linux-kbuild-*`, `linux-compiler-*` | Old and split packaging both resolved from index metadata; excludes `cloud`, `rt`, `dbg`, `unsigned`, arm64 `-16k` |
-| Ubuntu | Non-EOL series from Launchpad (`Active Development`, `Current Stable Release`, `Supported`); numeric (`24.04`) or codename (`noble`) accepted; `--release` override | `ga`, `hwe`, `backports` (only when published) | `amd64`, `arm64` | amd64: `https://archive.ubuntu.com/ubuntu`; arm64: `https://ports.ubuntu.com/ubuntu-ports`; pockets `<series>`, `-updates`, `-security`, `-backports` | Meta `linux-image-generic` (GA) / `linux-image-generic-hwe-<numeric-series>` (HWE) resolved to concrete `linux-image-<rel>-generic` or `linux-image-unsigned-<rel>-generic`, headers arch/common (`linux-headers-*` / `linux-hwe-<minor>-headers-*`), `linux-modules-*`, `linux-modules-extra-*` metadata when present, `linux-base` | Generic flavor only; `-64k`, `-edge`, non-generic flavors, `linux-main-modules-*` excluded; SHA512-only metadata accepted for development series (stonking/tenacious); `trusty` uses `Release` + `Packages.gz`; exact-series HWE required; backports currently publish no kernel packages and report `unpublished` |
-| Fedora | Currently supported numeric releases from Bodhi (verified F44/F45), fallback directory listing; `--release` override | `default` (GA + updates) | `amd64`, `arm64` (repo `x86_64`/`aarch64`) | `https://dl.fedoraproject.org/pub/fedora/linux/releases/<rel>/Everything/<repo_arch>/os` and `.../updates/<rel>/Everything/<repo_arch>` (no `/os`); repomd -> primary `.xml.zst`/`.gz`/`.xz` | `kernel-core`, `kernel-devel`, `kernel-devel-matched` (when present), `kernel-headers` (independent EVR, newest selected independent of core), module packages `kernel-modules-core`/`kernel-modules`/`kernel-modules-extra` metadata-only on demand | `updates-testing`, rawhide, debug, UKI, realtime excluded; exact-EVR devel/modules; RPM ghost `/boot/*` entries are not payload; arm64 ships DTBs |
-| AlmaLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream) | `amd64`, `arm64` | `https://repo.almalinux.org/almalinux/<major>/{BaseOS,AppStream}/<repo_arch>/os`; repomd -> primary `.xml.gz` | `kernel-core`, `kernel-devel`, `kernel-devel-matched` when present, `kernel-headers`, module packages metadata-only | Major 8: modules inside `kernel-core`, no `kernel-modules-core`; majors 9/10: split `kernel-modules-core` + `kernel-modules` + on-demand `kernel-modules-extra`; exact EVR matching; repomd signatures verified live with downloaded repo keys |
-| RockyLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream) | `amd64`, `arm64` | `https://dl.rockylinux.org/pub/rocky/<major>/{BaseOS,AppStream}/<repo_arch>/os` | Same RPM family and per-major variants as AlmaLinux | repomd signatures verified live |
-| RHEL proper | Explicit major (e.g. `9`) | `default` | `amd64`, `arm64` | Only via `RHEL_REPO_URL` or `RHEL_REPOS`; `file://` allowed; optional HTTP Basic auth | Same RPM family as AlmaLinux/RockyLinux (major variants handled) | Subscription-gated without config; no live access used; validated with local `file://` repo fixture |
+| Debian | `trixie`, `trixie-backports`, `forky`, `sid`, `experimental`, `bookworm`, `bullseye` (archive); `bookworm-backports`/`bullseye-backports` usable via `--suite` | `default` (release suites), `backports` (`*-backports`) | `amd64`, `arm64` | `https://deb.debian.org/debian` and `https://archive.debian.org/debian`; `dists/<suite>/main/binary-<arch>/Packages.xz`; `InRelease`/`Release` | Old style `linux-image-<ver>[-cloud|-rt][-arch][-16k][-unsigned]` or split `linux-binary-*`/`linux-binary-unsigned-*`/`linux-base-*`/`linux-modules-*` plus headers arch/common (`linux-headers-*-common`, `linux-headers-*-common-rt`), `linux-kbuild-*`, `linux-compiler-*` | Flavors: `generic`, `cloud`, `rt`, `unsigned`, `cloud-unsigned`, `rt-unsigned`, arm64 `16k`/`16k-unsigned`; alias `dbg` -> `debug` (debuginfo-only, explicit error). Old and split packaging both resolved from metadata; `-dbg` packages are never listed as bootable |
+| Ubuntu | Non-EOL series from Launchpad (`Active Development`, `Current Stable Release`, `Supported`); numeric (`24.04`) or codename (`noble`) accepted; `--release` override | `ga`, `hwe`, `backports` (only when published) | `amd64`, `arm64` | amd64: `https://archive.ubuntu.com/ubuntu`; arm64: `https://ports.ubuntu.com/ubuntu-ports`; pockets `<series>`, `-updates`, `-security`, `-backports` | Per-flavor meta `linux-image-generic`/`-lowlatency`/`-realtime`/`-virtual`/`-kvm`/`-edge`/`-aws`/`-azure`/`-gcp`/`-oem`/`-gke`/`-ibm`/`-oracle`/`-nvidia`/`-intel-iotg`/`-generic-64k`/... resolved to concrete `linux-image-<rel>-<flavor>` or `linux-image-unsigned-<rel>-<flavor>`; headers arch/common (`linux-headers-*`, vendor `linux-<flavor>-headers-*`/`linux-<vendor>-<ver>-headers-*`), `linux-modules-*`, `linux-modules-extra-*` metadata, `linux-base` | Flavors include `generic`, `lowlatency`, `realtime` (alias `rt`), `unsigned`, `virtual` (alias `cloud`), `kvm`, `edge`, `aws`, `azure`, `gcp`, `oem`, `gke`, `ibm`, `oracle`, `nvidia`, `intel-iotg` (alias `intel`) and `*‑64k` variants (`64k` alias -> `generic-64k`), plus `azure-fde`, `azure-nvidia`, `gkeop`, `vmware`, `raspi`, etc. `realtime` is published only in newer series (verified 26.10; absent in 24.04/22.04/20.04); exact-series HWE required; backports currently publish no kernel packages and report `unpublished`; SHA512-only metadata accepted for development series; `trusty` uses `Release` + `Packages.gz` |
+| Fedora | Currently supported numeric releases from Bodhi (verified F44/F45), fallback directory listing; `--release` override | `default` (GA + updates) | `amd64`, `arm64` (repo `x86_64`/`aarch64`) | `https://dl.fedoraproject.org/pub/fedora/linux/releases/<rel>/Everything/<repo_arch>/os` and `.../updates/<rel>/Everything/<repo_arch>` (no `/os`); repomd -> primary `.xml.zst`/`.gz`/`.xz` | `generic`: `kernel-core`, `kernel-devel`, `kernel-devel-matched`, `kernel-headers`, module packages `kernel-modules-core`/`kernel-modules`/`kernel-modules-extra`; `debug`: `kernel-debug-core`, `kernel-debug-devel`, `kernel-debug-devel-matched`, `kernel-debug-modules-*` plus `kernel-headers`; `rt`: `kernel-rt-*` when published; `uki-virt`: explicit unsupported (no direct vmlinuz path) | `kernel-debuginfo*` is never mapped as bootable; generic headers/devel and modules selected per exact family EVR; `kernel-headers` may be independently versioned; `updates-testing`, rawhide, EPEL and non-x86_64/aarch64 arches excluded; arm64 ships DTBs |
+| AlmaLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream; separate RT repo auto-fetched when present) | `amd64`, `arm64` | `https://repo.almalinux.org/almalinux/<major>/{BaseOS,AppStream,RT}/<repo_arch>/os` (RT repo optional; 404 ignored) | `generic`: `kernel-core`, `kernel-devel`, `kernel-devel-matched` when present, `kernel-headers`, module packages metadata-only; `debug`: `kernel-debug-core`/`kernel-debug-devel*`/`kernel-debug-modules-*` plus `kernel-headers`; `rt`: `kernel-rt-core`, `kernel-rt-devel`, `kernel-rt-modules-core`/`modules`/`modules-extra` (major 8 keeps modules in core) plus `kernel-headers`; `uki-virt`: explicit unsupported | RT lives in the separate `<major>/RT/<repo_arch>/os` repository, fetched automatically for AlmaLinux/RockyLinux when published; headers EVR strict for generic, independent `kernel-headers` allowed for RT/debug; major 8: modules inside `kernel-core`; repomd signatures verified live with downloaded repo keys |
+| RockyLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream; separate RT repo auto-fetched when present) | `amd64`, `arm64` | `https://dl.rockylinux.org/pub/rocky/<major>/{BaseOS,AppStream,RT}/<repo_arch>/os` (RT repo optional) | Same RPM family/flavors and per-major variants as AlmaLinux | RT repo verified for Rocky 8 amd64 and Rocky 9/10 amd64+arm64; Rocky 8 arm64 has no RT repo; repomd signatures verified live |
+| RHEL proper | Explicit major (e.g. `9`) | `default` | `amd64`, `arm64` | Only via `RHEL_REPO_URL` or `RHEL_REPOS`; `file://` allowed; optional HTTP Basic auth | Same RPM family/flavors as AlmaLinux/RockyLinux (generic, debug, rt, uki-virt unsupported) | Subscription-gated without config; RT requires the configured repository URLs to include the RT repository; no live RHEL access used; validated with local `file://` repo fixtures |
+
+### Kernel flavors and verified matrix
+
+Flavors are first-class selectors on every distro adapter. Adapters resolve
+package families per flavor, verify headers/modules/config/image presence, and
+retain legacy aliases. `list --flavor` and `fetch --flavor` accept canonical
+flavor names and documented aliases; an unknown flavor lists the supported
+flavors. Explicitly requesting an unavailable flavor fails with the reason and
+the distro/release/stream/arch; when `list` spans several streams and a flavor
+is published in some but not all, it lists published rows and warns about the
+skipped stream. Default `list` enumerates every published flavor and never
+silently hides a bootable family.
+
+Verified against live repository metadata on 2026-12-27 (see [Validation
+summary and limitations](#validation-summary-and-limitations) for live
+fetch/build/boot results):
+
+| Distro | Release / stream | Arch | Bootable flavors published and resolved | Explicitly unavailable / unsupported |
+|---|---|---|---|---|
+| Debian | bookworm, bullseye, trixie (`default` + `backports`) | amd64 | `generic`, `cloud`, `rt`, `unsigned`, `cloud-unsigned`, `rt-unsigned` | `debug`/`dbg`: only `linux-image-*-dbg` debug-symbol packages exist, not bootable; `16k`: arm64-only error |
+| Debian | bookworm, trixie (`default` + `backports`) | arm64 | `generic`, `cloud`, `rt`, `unsigned`, `cloud-unsigned`, `rt-unsigned`, `16k`, `16k-unsigned` | `debug`/`dbg`: debug-symbol packages only |
+| Debian | forky, sid, experimental | amd64, arm64 | Same metadata-driven discovery (not individually re-probed in Phase D); use `list` to see what is published | Same debuginfo-only and arm64-only rules apply |
+| Ubuntu | 24.04 (`ga`/`hwe`), 22.04/20.04 metadata | amd64 | `generic`, `lowlatency`, `unsigned`, `virtual` (alias `cloud`), `kvm`, `edge`, `aws`, `azure`, `gcp`, `oem`, `gke`, `ibm`, `oracle`, `nvidia`, `intel-iotg` (alias `intel`), `azure-fde`, `gkeop`, `vmware`, `nvidia-lowlatency` and other published vendor variants | `realtime`/`rt` not published for 24.04/22.04/20.04 (explicit "not published" error); `backports` publish no kernel packages; vendor flavors missing headers/modules fail with a specific missing-package error |
+| Ubuntu | 26.04, 26.10, 27.04 (`ga`/`hwe`) | amd64 | `generic`, `lowlatency`, `realtime` (alias `rt`), `unsigned`, `virtual`, vendor variants; live 26.10 GA/HWE realtime fetch/build/boot verified | `backports` have no realtime kernels (skipped with warning when listing all streams; explicit error if only that stream is selected) |
+| Ubuntu | 24.04 (`ga`/`hwe`) | arm64 | `generic`, `generic-64k` (alias `64k`) and published vendor/64k variants; `list` resolved `ubuntu-24.04-ga-generic-64k-arm64-6.8.0-163-generic-64k` | Same unavailable-vendor/missing-package rules |
+| Fedora | 44 (`default`) | amd64 | `generic` (`kernel-core` family), `debug` (`kernel-debug-core` family) | `rt`: not published in current Fedora release metadata (`missing kernel-rt-core` error); `uki-virt`: unified kernel images not bootable via direct vmlinuz; `kernel-debuginfo*` excluded |
+| Fedora | 44 (`default`) | arm64 | Same family mapping (`aarch64` repo arch) | Same `rt`/`uki-virt` rules |
+| AlmaLinux | 9 (`default`, separate RT repo) | amd64 | `generic`, `debug`, `rt` | `uki-virt` unsupported; RT requires the separate RT repository (auto-fetched when present) |
+| AlmaLinux | 9 | arm64 | `generic`, `debug` (RT repo absent: explicit `missing kernel-rt-core` error) | `rt` unavailable on arm64; Alma 8/10 RT x86_64 observed, no arm64 RT; `uki-virt` unsupported |
+| RockyLinux | 8 (`default`) | amd64 | `generic`, `debug`, `rt` | `uki-virt` unsupported; major 8 layout has modules inside core |
+| RockyLinux | 8 | arm64 | `generic`, `debug` | `rt` unavailable (no arm64 RT repository); `uki-virt` unsupported |
+| RockyLinux | 9, 10 (`default`, separate RT repo) | amd64, arm64 | `generic`, `debug`, `rt` | `uki-virt` unsupported |
+| RHEL proper | Configured major | amd64, arm64 | `generic`, `debug`, and `rt` if the configured RHEL repository URLs include RT packages | Subscription-gated without configuration; `uki-virt` unsupported; RT requires configuring the RT repository URL |
+
+Package-family notes:
+
+- **Debian:** old-style images `linux-image-<ver>-<arch>` and split images
+  `linux-binary-<ver>-<arch>` follow the same flavor suffixes (`-cloud`,
+  `-rt`, `-16k`, `-unsigned`); headers are `<arch>` plus common
+  (`linux-headers-<ver>-common`, or `-common-rt` for RT); kbuild is selected by
+  base version (`linux-kbuild-<base>`), compiler packages by base version;
+  modules are metadata-only until boot closure needs them. `debug`/`dbg` maps
+  only to `-dbg` debug-symbol packages and reports debuginfo-only.
+- **Ubuntu:** meta packages are resolved through dependency alternatives
+  (`signed | unsigned`) and flavor meta chains; concrete headers/common headers
+  are resolved dynamically, including vendor common headers such as
+  `linux-realtime-headers-<ver>`, `linux-lowlatency-headers-<ver>` and
+  `linux-aws-<ver>-headers-<ver>`. `unsigned` selects the concrete
+  `linux-image-unsigned-<rel>` package; `virtual`/`kvm` accept generic meta
+  chains when distro-specific packages are absent; `edge` uses the HWE edge
+  meta or concrete edge kernel; `oem` selects the newest `linux-image-oem-<major.minor>`
+  series meta; `realtime`/`rt` uses `linux-realtime-headers-*`.
+- **Fedora / AlmaLinux / RockyLinux / RHEL:** RPM families are mapped per
+  flavor (`kernel-core`/`kernel-debug-core`/`kernel-rt-core`) with matching
+  devel/devel-matched/modules packages, `kernel-headers` as the shared headers
+  package (newest fallback for debug/rt; exact EVR for generic), and exact
+  EVR/release selection; debuginfo packages are never bootable. RPM module
+  compression (`.ko.xz`/`.ko.zst`) is handled by the boot-module closure.
+- **Separate RT repositories:** AlmaLinux/RockyLinux fetch
+  `<root>/<major>/RT/<repo_arch>/os` as an optional repository; missing RT
+  repos/architectures yield an explicit `missing kernel-rt-core` error.
+  Configured RHEL repositories are opt-in and must include RT repository URLs
+  to resolve the `rt` flavor.
 
 Explicitly **unsupported / out of scope**:
 
-- Debian/Ubuntu edge or non-generic flavors (`cloud`, `rt`, `dbg`, `unsigned`-only,
-  `lowlatency`, `aws`, `azure`, `gcp`, `oem`, `gke`, `ibm`, `oracle`, `nvidia`,
-  `intel`, `-64k`, `-edge`, arm64 `-16k`), and architectures other than
-  `amd64`/`arm64`.
-- Fedora `updates-testing`, rawhide, EPEL, debug/realtime/UKI kernels, and
-  non-x86_64/aarch64 arches by default.
-- RHEL without a configured repository; RHEL minor/EUS selection beyond what
-  the configured repository exposes.
+- Architectures other than `amd64`/`arm64`.
+- Flavors that the distro does not publish or that are not direct-bootable:
+  Debian debug-symbol `-dbg` as a kernel, Fedora/RHEL `uki-virt`, vendor
+  flavors lacking headers/modules, and arbitrary unknown flavor names (all
+  report explicit errors; `list` enumerates what is published rather than
+  excluding it).
+- Fedora `updates-testing`, rawhide, EPEL; RHEL without a configured
+  repository; RHEL minor/EUS selection beyond what the configured repository
+  exposes.
 - Distro-specific guest userland exports; arm64 OpenZFS userland export is
   deferred (kernel acquisition/build/test and a minimal arm64 boot rootfs are
   in scope).
@@ -185,13 +260,24 @@ Explicitly **unsupported / out of scope**:
 - Pockets are aggregated with Debian version ordering; equal versions merge
   pocket origins. Release pocket is required; backports candidates are only
   those present in `<series>-backports`.
-- Meta packages are resolved through dependency alternatives (`signed | unsigned`);
-  concrete headers/common headers are resolved dynamically (for example
-  `linux-headers-<rel>` or `linux-hwe-<minor>-headers-<rel>`).
+- Meta packages are resolved per flavor through dependency alternatives
+  (`signed | unsigned`); concrete headers/common headers are resolved
+  dynamically (for example `linux-headers-<rel>`,
+  `linux-hwe-<minor>-headers-<rel>`, `linux-realtime-headers-<minor>`,
+  `linux-aws-<minor>-headers-<vers>`). `cloud` is an alias for `virtual`,
+  `rt` for `realtime`, `intel` for `intel-iotg`, `64k` for `generic-64k`, and
+  `kvm`/`virtual` accept generic meta chains when their own meta is absent.
+  `oem` resolves the newest series-scoped `linux-image-oem-<major.minor>`
+  meta.
 - `linux-modules-*` and `linux-modules-extra-*` are recorded as metadata
   package records; payloads are downloaded on demand when boot-module closure
   needs them. `System.map` (shipped by the modules package) is not extracted
   during normal fetch; its absence is recorded and build does not require it.
+- `realtime` (alias `rt`) is published only for newer development series
+  (verified live for 26.10; absent for 24.04/22.04/20.04), so explicit
+  `--flavor rt` on older series fails with an explicit unavailable message.
+  Vendor flavors may lack headers or modules in a given release/pocket; those
+  fail with the exact missing package rather than being silently dropped.
 - `stonking`/`tenacious` currently publish only SHA512 metadata; the harness
   verifies SHA512, stores the metadata hash type, and always computes/stores
   SHA256 of downloaded bytes. No repo SHA256 is claimed.
@@ -209,6 +295,11 @@ URL credentials are rejected without echoing them; `RHEL_REPO_URL` and
 `RHEL_REPOS` together are an error; a password without a user is an error.
 Credentials are never printed, placed in manifest URLs or logged.
 
+RHEL repositories must include the RT repository URLs to resolve the `rt`
+flavor; only configured URLs are consulted. AlmaLinux/RockyLinux automatically
+try the optional `<base>/<major>/RT/<repo_arch>/os` repository after
+BaseOS/AppStream and ignore it when absent (404).
+
 Without configuration, explicit `--distro rhel` `list`/`fetch` fails with a
 subscription-gated message naming `RHEL_REPO_URL`, `RHEL_REPOS`, `RHEL_USER`,
 `RHEL_PASSWORD`, and suggesting `almalinux`/`rocky`. Default `list` skips
@@ -218,11 +309,11 @@ or `--id`.
 
 ## Kernel IDs and legacy aliases
 
-Canonical identity is `(distro, release, stream, arch)` and canonical kernel IDs
-are:
+Canonical identity has five fields `(distro, release, stream, flavor, arch)`
+and canonical kernel IDs are:
 
 ```text
-<distro>-<release>-<stream>-<arch>-<version_token>
+<distro>-<release>-<stream>-<flavor>-<arch>-<version_token>
 ```
 
 - `distro`: `debian`, `ubuntu`, `fedora`, `almalinux`, `rocky`, `rhel`.
@@ -231,52 +322,87 @@ are:
   release (`44`, ...); RHEL-family major (`8`, `9`, `10`).
 - `stream`: Debian `default`/`backports`; Ubuntu `ga`/`hwe`/`backports`;
   Fedora/RHEL-family `default`.
+- `flavor`: kernel family within the distro; `generic` is the default when
+  omitted. Debian: `generic`, `cloud`, `rt`, `unsigned`, `cloud-unsigned`,
+  `rt-unsigned`, `16k`, `16k-unsigned`, `debug` (alias `dbg`; debug-symbol-only
+  explicit error). Ubuntu: `generic`, `lowlatency`, `realtime` (alias `rt`),
+  `unsigned`, `virtual` (alias `cloud`), `kvm`, `edge`, `aws`, `azure`, `gcp`,
+  `oem`, `gke`, `ibm`, `oracle`, `nvidia`, `intel-iotg` (alias `intel`),
+  `generic-64k` (alias `64k`), `lowlatency-64k`, `realtime-64k`, `aws-64k`,
+  `azure-64k`, `azure-fde`, `azure-nvidia`, `gcp-64k`, `gke-64k`, `gkeop`,
+  `vmware`, `raspi`, `raspi-realtime`, `oracle-64k`, `nvidia-64k`,
+  `nvidia-lowlatency`, `nvidia-lowlatency-64k`, `nvidia-bos`, `nvidia-bos-64k`,
+  `bluefield`, `xilinx-zynqmp`. Fedora/AlmaLinux/RockyLinux/RHEL: `generic`,
+  `debug`, `rt`, `uki-virt` (explicitly unsupported for direct vmlinuz boot).
+  Unknown names fail with the supported/alias list.
 - `arch`: `amd64` or `arm64` (input aliases `x86_64`/`x86-64`/`x64` and
   `aarch64` are accepted).
-- `version_token`: Debian suffix (`6.12.117+deb13`), Ubuntu kernel
-  release/flavor (`6.8.0-163-generic`), Fedora/RHEL-family kernel release with
-  repo arch (`7.3.11-200.fc44.x86_64`, `5.14.0-741.38.1.el9_9.x86_64`).
+- `version_token`: Debian suffix including its flavor suffix for non-generic
+  kernels (`6.12.117+deb13`, `6.12.117+deb13-rt`, `6.12.117+deb13-cloud`,
+  `6.12.117+deb13-16k`); Ubuntu kernel release including flavor
+  (`6.8.0-163-generic`, `6.8.0-163-lowlatency`, `7.3.0-10-realtime`,
+  `6.8.0-163-generic-64k`); Fedora/RHEL-family kernel release with repo arch
+  (`7.3.11-200.fc44.x86_64`, `7.3.11-200.fc44.x86_64+debug`,
+  `5.14.0-741.38.1.el9_9.x86_64+rt`).
 
-Examples:
+Examples (canonical IDs):
 
 ```text
-debian-trixie-default-amd64-6.12.117+deb13
-debian-trixie-backports-amd64-7.3.8+deb13
-debian-trixie-default-arm64-6.12.117+deb13
-ubuntu-24.04-ga-amd64-6.8.0-163-generic
-ubuntu-24.04-hwe-amd64-7.0.0-56-generic
-ubuntu-22.04-hwe-arm64-6.8.0-163-generic
-fedora-44-default-amd64-7.3.11-200.fc44.x86_64
-fedora-45-default-arm64-7.3.11-300.fc45.aarch64
-almalinux-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64
-rocky-8-default-arm64-4.18.0-553.201.1.el8_10.aarch64
-rhel-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64
+debian-trixie-default-generic-amd64-6.12.117+deb13
+debian-trixie-default-rt-amd64-6.12.117+deb13-rt
+debian-trixie-default-cloud-amd64-6.12.117+deb13-cloud
+debian-trixie-default-16k-arm64-6.12.117+deb13-16k
+debian-trixie-backports-generic-amd64-7.3.8+deb13
+ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic
+ubuntu-24.04-ga-lowlatency-amd64-6.8.0-163-lowlatency
+ubuntu-24.04-ga-unsigned-amd64-6.8.0-163-generic
+ubuntu-26.10-ga-realtime-amd64-7.3.0-10-realtime
+ubuntu-24.04-ga-generic-64k-arm64-6.8.0-163-generic-64k
+ubuntu-24.04-hwe-generic-amd64-7.0.0-56-generic
+fedora-44-default-generic-amd64-7.3.11-200.fc44.x86_64
+fedora-44-default-debug-amd64-7.3.11-200.fc44.x86_64+debug
+almalinux-9-default-generic-amd64-5.14.0-741.38.1.el9_9.x86_64
+almalinux-9-default-rt-amd64-5.14.0-741.38.1.el9_9.x86_64+rt
+almalinux-9-default-debug-amd64-5.14.0-741.38.1.el9_9.x86_64+debug
+rocky-8-default-generic-arm64-4.18.0-553.201.1.el8_10.aarch64
+rhel-9-default-generic-amd64-5.14.0-741.38.1.el9_9.x86_64
 ```
 
 Legacy compatibility:
 
-- Old Debian cached IDs and canonical aliases: `bookworm-6.1.0-50`,
-  `trixie-6.12.117+deb13`, `trixie-backports-7.3.4+deb13`, `experimental-7.4`,
-  etc. The old `<suite>-<suffix>` ID remains accepted everywhere a kernel ID is
-  accepted (`fetch --id`, `build`, `test`, `run`, `shell`, `qga`, `stop`,
-  `prune` filters via manifest).
-- Custom kernels (`custom-*`, suite `custom`) have no distro metadata; they
-  normalize as custom identities, keep their original paths/ID, and are never
-  auto-pruned by distro refresh/prune logic. They remain buildable and bootable.
-- Existing physical directories and build/log/userland directories are never
-  renamed or recreated by alias resolution. Manifest loading normalizes legacy
-  manifests in memory (`distro=debian`, `arch=amd64`, inferred release/stream,
-  `canonical_id`, `legacy_ids`) without rewriting files (a legacy absolute
-  data-root path recorded before consolidation is rebased to the active data
-  directory on load).
-- Exact physical directory names take precedence; an ambiguous alias fails with
-  an explicit error listing matches. Building/testing a canonical ID finds
-  existing `build/<legacy-id>/<label>/` trees.
+- Pre-flavor manifests and IDs use 4-element identity
+  `(distro, release, stream, arch)` and an old canonical ID without the flavor
+  field: `<distro>-<release>-<stream>-<arch>-<version_token>`. On load, old
+  4-element identities and manifests without a flavor normalize in memory to
+  flavor `generic` (they are not rewritten). When a new canonical ID is
+  computed for an existing legacy manifest, the old canonical ID is preserved
+  in `legacy_ids`.
+- Old Debian cached IDs/canonical aliases such as `bookworm-6.1.0-50`,
+  `trixie-6.12.117+deb13`, `trixie-backports-7.3.4+deb13`, `experimental-7.4`
+  remain accepted everywhere a kernel ID is accepted (`fetch --id`, `build`,
+  `test`, `run`, `shell`, `qga`, `stop`, `pin`, `unpin`, `prune`/`clean`
+  filters via manifests). Old pre-flavor canonical IDs such as
+  `debian-trixie-default-amd64-6.12.117+deb13`,
+  `ubuntu-24.04-ga-amd64-6.8.0-163-generic`,
+  `fedora-44-default-amd64-7.3.11-200.fc44.x86_64`, or
+  `almalinux-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64` also resolve as
+  legacy aliases for the generic flavor.
+- Existing physical kernel directories and `build/`, `logs/`, `userland/`
+  trees are never renamed or recreated by alias resolution; manifest loading
+  normalizes old manifests in memory (`distro`, `arch`, inferred
+  release/stream, flavor `generic`, new `canonical_id`, `legacy_ids`) without
+  rewriting files. Exact physical directory names take precedence; an
+  ambiguous alias fails with an explicit error listing matches. Building/testing
+  a new canonical ID finds existing `build/<legacy-id>/<label>/` trees.
+- Custom kernels (`custom-*`, suite `custom`) have no distro metadata and no
+  canonical distro identity; they normalize as custom identities, keep their
+  original paths/ID, remain buildable and bootable, and are never auto-pruned
+  by distro refresh/prune logic.
 - When a newer version is fetched for an identity that has an older extraction
   (including a legacy Debian directory), the new canonical directory is
-  installed and the older extraction directory for the same identity is removed
-  after success; its `build/`, `logs/`, `userland/` and custom kernels are
-  preserved.
+  installed and the older extraction directory for the same five-field
+  identity is removed after success; its `build/`, `logs/`, `userland/` and
+  custom kernels are preserved. Pinned older extractions coexist.
 
 ## Recipes
 
@@ -546,66 +672,92 @@ Set `K=~/workspace/vm/kernel-harness/kernel-harness.py` in the examples.
 ### List and fetch
 
 ```sh
-# Show available kernels (24h index caches are reused unless --refresh)
+# Show available kernels (24h index caches are reused unless --refresh);
+# list enumerates every published flavor by default
 $K list --suite trixie --suite trixie-backports --arch amd64
 $K list --distro ubuntu --release 24.04 --arch amd64
-$K list --distro fedora --release 44 --arch amd64 --grep '7\.3\.11'
-$K list --distro almalinux --release 9 --arch amd64
+$K list --distro ubuntu --release 24.04 --arch amd64 --flavor lowlatency
+$K list --distro ubuntu --release 26.10 --stream ga --arch amd64 --flavor rt
+$K list --distro fedora --release 44 --arch amd64 --flavor generic --grep '7\.3\.11'
+$K list --distro almalinux --release 9 --arch amd64 --flavor rt
 $K list --distro rocky --release 8 --arch arm64
 $K list --distro ubuntu --release noble --stream hwe --arch amd64 --refresh
+$K list --distro debian --release trixie --arch amd64 --flavor rt \
+  --flavor cloud
 
-# Fetch the newest kernel for an identity (filters are repeatable; arch default amd64)
+# Fetch the newest kernel for an identity (filters are repeatable; arch default
+# amd64; flavor defaults to generic)
 $K fetch --distro debian --release trixie --arch amd64
+$K fetch --distro debian --release trixie --arch amd64 --flavor rt
+$K fetch --distro debian --release trixie --arch arm64 --flavor 16k
 $K fetch --distro ubuntu --release 24.04 --stream ga --arch amd64 --latest
+$K fetch --distro ubuntu --release 24.04 --stream ga --arch amd64 --flavor lowlatency
+$K fetch --distro ubuntu --release 24.04 --stream ga --arch amd64 --flavor unsigned
+$K fetch --distro ubuntu --release 26.10 --stream ga --arch amd64 --flavor rt
 $K fetch --distro ubuntu --release noble --stream hwe --arch amd64
 $K fetch --distro fedora --release 44 --arch amd64
+$K fetch --distro fedora --release 44 --arch amd64 --flavor debug
 $K fetch --distro almalinux --release 9 --arch amd64
+$K fetch --distro almalinux --release 9 --arch amd64 --flavor rt
 $K fetch --distro rocky --release 9 --arch amd64
 
-# Legacy Debian compatibility
+# Legacy Debian compatibility and pre-flavor canonical aliases
 $K fetch --suite experimental --latest
 $K fetch --suite trixie --arch amd64 --latest
+$K fetch --id ubuntu-24.04-ga-amd64-6.8.0-163-generic
 
 # Pin an exact canonical or legacy ID (offline reuse when already extracted)
 $K fetch --id bookworm-6.1.0-50
-$K fetch --id debian-trixie-default-amd64-6.12.117+deb13
-$K fetch --id ubuntu-24.04-ga-arm64-6.8.0-163-generic
+$K fetch --id debian-trixie-default-generic-amd64-6.12.117+deb13
+$K fetch --id ubuntu-24.04-ga-generic-arm64-6.8.0-163-generic
+$K fetch --id debian-trixie-default-rt-amd64-6.12.117+deb13-rt
 
 # Re-verify/re-extract atomically; refresh metadata; retain package files
-$K fetch --id debian-trixie-default-amd64-6.12.117+deb13 --force
+$K fetch --id debian-trixie-default-generic-amd64-6.12.117+deb13 --force
 $K fetch --distro fedora --release 44 --arch amd64 --refresh
 $K fetch --distro ubuntu --release 24.04 --stream ga --arch amd64 --keep-debs
 $K fetch --distro ubuntu --release 24.04 --stream ga --arch amd64 --keep-packages
 
 # Pin on successful fetch/reuse (optional --pin-reason recorded in .pinned)
-$K fetch --id debian-trixie-default-amd64-6.12.117+deb13 --pin \
+$K fetch --id debian-trixie-default-generic-amd64-6.12.117+deb13 --pin \
   --pin-reason keep-for-regression
 $K pin trixie-6.12.117+deb13 --reason old-version
 $K unpin trixie-6.12.117+deb13
 ```
 
-`list` columns are `ID`, `LEGACY`, `VERSION`, `ARCH`, `DISTRO`, `RELEASE`,
-`STREAM`, `IMAGE`, `SIZE`, `PIN`; `PIN` is `yes` when a matching extracted
-kernel directory is pinned (canonical, legacy or matching alias) and `-`
-otherwise. Debian lists available suffixes (canonical IDs plus legacy
-aliases); Ubuntu lists newest per stream; Fedora/RHEL-family indexes retain all
-kernel versions so historical versions can be listed and pinned with `--id`
-(output can be long for large RPM repositories). Filters: `--distro`,
-`--release` (numeric/codename aliases for Ubuntu), `--stream`, `--arch`,
-`--suite` (Debian compatibility), `--grep` (regex over ID/fields).
+`list` columns are `ID`, `LEGACY`, `VERSION`, `ARCH`, `FLAVOR`, `DISTRO`,
+`RELEASE`, `STREAM`, `IMAGE`, `SIZE`, `PIN`; `PIN` is `yes` when a matching
+extracted kernel directory is pinned (canonical, legacy or matching alias) and
+`-` otherwise. `list` enumerates all published supported flavors by default
+rather than excluding non-generic families; `--flavor` is a repeatable filter
+accepting flavor aliases (for example `rt` matches Ubuntu `realtime` and
+Debian `rt`; `debug` for Debian reports only debuginfo packages and fails with
+an explicit message). Debian lists available suffixes (canonical IDs plus
+legacy aliases, per flavor); Ubuntu lists newest per stream and flavor;
+Fedora/RHEL-family indexes retain all kernel versions so historical versions
+can be listed and pinned with `--id` (output can be long for large RPM
+repositories). Filters: `--distro`, `--release` (numeric/codename aliases for
+Ubuntu), `--stream`, `--arch`, `--flavor`, `--suite` (Debian compatibility),
+`--grep` (regex over ID/fields). An explicit unavailable flavor fails with an
+actionable error; when `list` spans streams and a flavor is published in some
+but not all, published rows are shown and skipped streams are warned.
 
-`fetch` resolves the newest published candidate for the selected identity, or
-pins an exact `--id`; `--latest` and `--name` remain accepted for
-compatibility. `--pin` writes the pin marker whether the extraction was newly
-fetched or reused; `--pin-reason TEXT` stores an optional reason. `--keep-debs`
-and its documented alias `--keep-packages` retain downloaded package files
-(DEBs/RPMs) in `cache/pkgs/<distro>/<release>/<arch>/`; without either flag,
-files are removed after successful extraction. Without a resolvable target it
-fails with an actionable error. Only kernel image, headers/common
+`fetch` resolves the newest published candidate for the selected identity
+(flavor defaults to `generic`), or pins an exact `--id`; `--latest` and
+`--name` remain accepted for compatibility. `--pin` writes the pin marker
+whether the extraction was newly fetched or reused; `--pin-reason TEXT` stores
+an optional reason. `--keep-debs` and its documented alias `--keep-packages`
+retain downloaded package files (DEBs/RPMs) in
+`cache/pkgs/<distro>/<release>/<arch>/`; without either flag, files are removed
+after successful extraction. Without a resolvable target it fails with an
+actionable error; unavailable flavors, stacks without headers/modules, and
+debuginfo-only packages fail explicitly. Only kernel image, headers/common
 headers/kbuild/devel, and small base/meta packages are downloaded for a fetch
 (module packages are metadata-only until boot closure needs them).
-Size examples observed: Debian trixie amd64 119 MiB; Ubuntu GA amd64 31 MiB;
-Fedora 44 amd64 81 MiB; AlmaLinux 9 amd64 38 MiB; RockyLinux 9 amd64 38 MiB.
+Size examples observed: Debian trixie amd64 generic 119 MiB, RT 117 MiB, cloud
+48 MiB; Ubuntu 24.04 GA lowlatency 32 MiB, unsigned 31 MiB; Ubuntu 26.10 GA
+realtime 34 MiB; Fedora 44 amd64 generic 81 MiB, debug 63 MiB; AlmaLinux 9
+amd64 generic/RT 38/37 MiB; RockyLinux 9 amd64 38 MiB.
 
 ### Build recipe modules for a kernel
 
@@ -632,13 +784,13 @@ The examples below omit `--recipe` when the local default is OpenZFS.
 
 ```sh
 # Patched working tree (tracked changes only)
-$K build debian-trixie-default-amd64-6.12.117+deb13 --label patched --worktree-diff
+$K build debian-trixie-default-generic-amd64-6.12.117+deb13 --label patched --worktree-diff
 
 # Baseline at upstream ref
-$K build ubuntu-24.04-ga-amd64-6.8.0-163-generic --label base --ref openzfs/master
+$K build ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic --label base --ref openzfs/master
 
 # Specific branch/ref with faster no-debug build
-$K build fedora-44-default-amd64-7.3.11-200.fc44.x86_64 \
+$K build fedora-44-default-generic-amd64-7.3.11-200.fc44.x86_64 \
   --label phase8 --ref cpu-isolation --no-debug --jobs 6
 
 # Legacy/custom IDs work unchanged
@@ -745,6 +897,7 @@ $K prune --distro debian --stream backports
 # indexes (TTL refresh); report first
 $K prune --unpublished --offline --dry-run
 $K prune --unpublished --distro debian --release trixie --arch amd64 --dry-run
+$K prune --unpublished --flavor rt --dry-run
 $K prune --unpublished --include-pinned
 ```
 
@@ -755,20 +908,23 @@ $K prune --unpublished --include-pinned
   PID is still alive;
 - expired or corrupt normalized index files, and expired/corrupt raw metadata
   and discovery caches under `cache/index`/`cache/meta`;
-- older or duplicate extracted kernels for the same identity (keeping the
-  newest by distro version ordering and preferring canonical directories for
-  equal versions), skipping pinned extractions unless `--include-pinned` is
-  given.
+- older or duplicate extracted kernels for the same five-field identity
+  (keeping the newest by distro version ordering and preferring canonical
+  directories for equal versions), skipping pinned extractions unless
+  `--include-pinned` is given.
 
 `prune --unpublished` adds identity-based removal: it groups selected extracted
-kernels by identity `(distro, release, stream, arch)` filtered by `--distro`,
-`--release`, `--stream`, `--arch`, loads the current index for each identity
-using the adapters and normal 24 h TTL (or `--refresh` to bypass TTL), computes
-the published candidates, and removes unpinned, non-custom extractions whose
-identity/canonical ID/suffix/kernel release is no longer published. It reports
-every removal and every skipped source/kernel. **Safety:** a source whose index
-cannot be loaded (network error, missing/corrupt cache, offline with no cached
-index, unavailable release/stream) is reported as
+kernels by five-field identity `(distro, release, stream, flavor, arch)`
+filtered by `--distro`, `--release`, `--stream`, `--flavor`, `--arch` (legacy
+manifests without a flavor normalize to `generic`), loads the current index for
+each identity using the adapters and normal 24 h TTL (or `--refresh` to bypass
+TTL), computes the published candidates, and removes unpinned, non-custom
+extractions whose identity/canonical ID/suffix/kernel release is no longer
+published. Different flavors of the same version/arch are distinct identities
+(not duplicates), and duplicate prune groups by the same five-field identity.
+It reports every removal and every skipped source/kernel. **Safety:** a source
+whose index cannot be loaded (network error, missing/corrupt cache, offline
+with no cached index, unavailable release/stream) is reported as
 `skipped: source ... unavailable/unverified` and all kernels depending on that
 source are preserved; failure is never treated as “unpublished”. A successfully
 loaded source with zero published candidates *is* distinguished from an
@@ -791,28 +947,28 @@ extractions), pinned kernels unless `--include-pinned`, or `build/`, `logs/`,
 
 ```sh
 # Serial shell attached to the current terminal (default)
-$K shell debian-trixie-default-amd64-6.12.117+deb13 --label patched
+$K shell debian-trixie-default-generic-amd64-6.12.117+deb13 --label patched
 
 # Detached guest with SSH key-only root login and auto-selected loopback port
-$K shell ubuntu-24.04-ga-amd64-6.8.0-163-generic --label patched --detach --timeout 90
+$K shell ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic --label patched --detach --timeout 90
 # prints the exact ssh command, serial log, qga socket, and stop command
 SSH="ssh -i ~/workspace/vm/kernel-harness/data/cache/ssh/id_ed25519 -p PORT \
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1"
 $SSH 'uname -r; echo hi > /mnt/host/from-guest'
 
 # Run a command/script in the guest, capture output, propagate rc, poweroff
-$K run fedora-44-default-amd64-7.3.11-200.fc44.x86_64 --label phase8 \
+$K run fedora-44-default-generic-amd64-7.3.11-200.fc44.x86_64 --label phase8 \
   --cmd 'uname -r; echo HB_RUN_OK'
-$K run almalinux-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64 --label phase8 \
+$K run almalinux-9-default-generic-amd64-5.14.0-741.38.1.el9_9.x86_64 --label phase8 \
   --cmd 'uname -r; echo HB_RUN_OK'    # 9p unavailable warning; embedded cmd works
 
 # Drive the guest agent QMP socket of a running detached guest (amd64)
-$K qga ubuntu-24.04-ga-amd64-6.8.0-163-generic exec --cmd 'uname -r; id'
-$K qga ubuntu-24.04-ga-amd64-6.8.0-163-generic put ./local.txt /tmp/remote.txt
-$K qga ubuntu-24.04-ga-amd64-6.8.0-163-generic get /tmp/remote.txt ./fetched.txt
+$K qga ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic exec --cmd 'uname -r; id'
+$K qga ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic put ./local.txt /tmp/remote.txt
+$K qga ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic get /tmp/remote.txt ./fetched.txt
 
 # Quit and clean sockets/state
-$K stop ubuntu-24.04-ga-amd64-6.8.0-163-generic
+$K stop ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic
 ```
 
 Shared `test`/`run`/`shell` options: `--recipe`, `--label`, `--cpus` (default
@@ -990,7 +1146,7 @@ with an explicit deferral error. Its manifest records `arch`, `recipe`
 
 ```sh
 $K userland patched --worktree-diff
-$K run ubuntu-24.04-ga-amd64-6.8.0-163-generic --label phase8 --userland patched --cmd '
+$K run ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic --label phase8 --userland patched --cmd '
   uname -r
   . /mnt/host/env.sh
   zpool version
@@ -1027,8 +1183,9 @@ userland export is deferred); an explicit `--share <dir>` can still be passed.
   per-invocation refresh memoization prevents duplicate fetches within one CLI
   command. Independent of `--force` and composable.
 - **Reuse:** if the newest candidate matches an extracted kernel for the same
-  identity on kernel release/version, selected package versions and
-  SHA256/SHA512 checksums, required artifacts and module metadata, fetch prints
+  five-field identity (distro, release, stream, flavor, arch) on kernel
+  release/version, selected package versions and SHA256/SHA512 checksums,
+  required artifacts and module metadata, fetch prints
   `already fetched: <dir>` and performs no download, extraction or inode change.
   Explicit `--id` reuse works offline; legacy Debian physical directories and
   custom kernels participate. Same version with changed package checksums is
@@ -1036,8 +1193,9 @@ userland export is deferred); an explicit `--share <dir>` can still be passed.
 - **Atomic replacement:** newer version downloads/verifies packages into temp
   staging, extracts into a temporary tree on the same filesystem, normalizes and
   validates all artifacts, writes the manifest, and installs atomically under
-  the per-identity lock. Old same-identity extractions (including legacy Debian
-  IDs and duplicate physical aliases) are moved aside and removed only after
+  the per-identity lock (which includes the flavor). Old same-identity
+  extractions (including legacy Debian IDs and duplicate physical aliases) are
+  moved aside and removed only after
   successful install; a failed install restores the previous extraction.
   Pinned previous extractions are skipped by cleanup and coexist with the new
   extraction; a `.pinned` marker on an atomically replaced target is preserved.
@@ -1088,11 +1246,17 @@ preserving legacy keys (`id`, `suite`, `suffix`, `version`, `vmlinuz`, `root`,
 include:
 
 - **Identity:** `schema`, `id`, `distro`, `release`, `stream`, `arch`,
-  `distro_arch`, `identity`, `canonical_id`, `legacy_ids`.
-- **Kernel:** `version` (package version/EVR), `kernel_release`, `flavor`,
-  `suffix`, `suite` (Debian compatibility), plus distro-specific variants such
-  as Ubuntu signing/series or RHEL-family `package_variant`, `modules_in_core`,
-  `module_compression`, `module_package_roles`.
+  `distro_arch`, `identity` (five-element list
+  `[distro, release, stream, flavor, arch]`; legacy 4-element lists are
+  normalized in memory to flavor `generic`), `canonical_id` (new five-field
+  ID), `legacy_ids` (old pre-flavor canonical ID, old physical directory name,
+  and old flavorless aliases).
+- **Kernel:** `version` (package version/EVR), `kernel_release`, `flavor`
+  (explicit flavor name, default `generic`; no longer overloaded with the
+  package suffix), `suffix`, `suite` (Debian compatibility), plus
+  distro-specific variants such as Ubuntu signing/series or RHEL-family
+  `package_variant`, `modules_in_core`, `module_compression`,
+  `module_package_roles`.
 - **Source:** repository type/URLs, release/stream, Debian suites or Ubuntu
   pockets, BaseOS/AppStream/GA+updates names, index/repomd/primary URLs,
   checksums/open-checksums/sizes/formats/revisions, signature verification
@@ -1114,6 +1278,10 @@ include:
   absolute paths, normalized/created symlinks, fixed file count, notes on
   missing optional artifacts (for example Debian placeholder `System.map` or
   Ubuntu `System.map` metadata-only), `fetched_at`/`extracted_at`.
+- **Build/userland manifests:** recipe build manifests record `kernel_id`,
+  `canonical_id`, five-element `identity`, explicit `flavor`, `arch` and
+  `kernel_release`; recipe userland manifests record `identity: null` and
+  `flavor: null` (kernel-independent) alongside recipe metadata.
 - **Boot modules:** separate `kernels/<id>/boot-modules/manifest.json` with
   format 2 (legacy Debian) or format 3 (current: arch, kernel, release, source
   packages, requested/requested_missing modules, modules, dependencies,
@@ -1224,7 +1392,7 @@ unchanged):
   expired index/non-removal/idempotence; lock timeout error and concurrent
   same-identity fetch serialization.
 - **Clean/pin/unpublished prune (Phase B fixture/temp tests):** 23 stdlib tests
-  (part of the current 37-test suite) run with
+  (part of the current 49-test suite) run with
   `python3 -B -m unittest discover -s tests -v` in temp data dirs:
   every `clean` scope dry-run/prompt/actual, filters/`--older-than`, custom and
   pinned behavior, `clean all` SSH-key/pin flag combinations, escaping-symlink
@@ -1257,6 +1425,34 @@ unchanged):
   a generic `example-kbuild` module built against bookworm, loaded in QEMU via
   `/test/modules.conf` (`loaded example_kbuild (example_kbuild.ko)`) and
   appeared in `/proc/modules`; all temp build/log outputs were removed.
+- **Flavors and RT-first validation (Phase D, live metadata + temp data dirs,
+  2026-12-27):** `list` live metadata probes confirmed Debian `bookworm`/
+  `bullseye`/`trixie` amd64 + `bookworm`/`trixie` arm64 flavors (generic,
+  cloud, rt, unsigned, cloud-unsigned, rt-unsigned, arm64 16k/16k-unsigned;
+  backports split packaging), Ubuntu 24.04/26.10 flavor sets, Fedora 44
+  generic/debug plus explicit rt/uki-virt errors, and AlmaLinux 9 generic/
+  debug/rt with auto-fetched RT repository (Alma arm64 RT absent). Explicit
+  unavailable errors verified for Debian `debug` (debuginfo-only) and 16k on
+  amd64, Ubuntu 24.04 `rt` (not published), Fedora `rt`/`uki-virt`, and Alma
+  arm64 `rt`. **RT end-to-end first:** Debian trixie amd64 RT
+  (`debian-trixie-default-rt-amd64-6.12.117+deb13-rt`) fetched, OpenZFS recipe
+  built `spl.ko`/`zfs.ko`, `run --cmd` booted `6.12.117+deb13-rt-amd64` with
+  `zfs`/`spl` in `/proc/modules` (`CONFIG_PREEMPT_RT=y` in config), rc=0;
+  Ubuntu 26.10 amd64 realtime (`ubuntu-26.10-ga-realtime-amd64-7.3.0-10-realtime`)
+  fetched/built/booted `7.3.0-10-realtime` with modules loaded, rc=0; AlmaLinux
+  9 amd64 RT (`almalinux-9-default-rt-amd64-5.14.0-741.38.1.el9_9.x86_64+rt`)
+  fetched/built/booted `5.14.0-741.38.1.el9_9.x86_64+rt` with modules loaded,
+  rc=0 (expected missing-9p warning). Other live validations: Debian trixie
+  cloud and Ubuntu 24.04 lowlatency fetched/built/booted with modules loaded;
+  Ubuntu 24.04 unsigned fetched, OpenZFS built, booted `6.8.0-163-generic`
+  with `zfs`/`spl` loaded; Debian trixie arm64 16k fetched (build blocked by
+  the documented Debian arm64 kbuild source gap); Fedora 44 debug fetched and
+  the generic `example-kbuild` built/booted/loaded, while the OpenZFS recipe
+  failed at modpost on GPL-only/ASAN symbols because Fedora debug enables
+  KASAN/LOCKDEP. All live fetches/builds/boots used temporary data directories;
+  real `data/` kernels/build labels/userland/SSH keys were preserved. The full
+  stdlib suite (`PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s
+  tests -v`) ran 49 tests: 23 core + 14 recipe + 12 flavor tests, all OK.
 - **Arm64 live builds/boots (follow-up after installing arm64 prerequisites):**
   using temp data dir `/tmp/kernel-harness-arm64-live/data` and
   `--ref cpu-isolation --no-debug --jobs 4`:
@@ -1306,8 +1502,32 @@ Blocked/skipped and explicit limitations:
 - **Debian arm64 module cross-build** is blocked by Debian's prebuilt-only
   `linux-kbuild-*` arm64 package (no kbuild tool sources to rebuild host tools
   on amd64; exact package-gap error). Debian arm64 acquisition, normalization,
-  boot-module closure and moduleless QEMU boot were validated; use full kernel
-  source, matching host-arch kbuild tools, or an arm64 host to build modules.
+  boot-module closure and moduleless QEMU boot were validated (including the
+  16k flavor fetch); use full kernel source, matching host-arch kbuild tools,
+  or an arm64 host to build modules.
+- **Flavor validation coverage:** full fetch/build/boot was validated for
+  Debian trixie amd64 RT, cloud, generic (cached) and arm64 16k fetch-only;
+  Ubuntu 24.04 lowlatency, unsigned and 26.10 realtime; AlmaLinux 9 RT;
+  Fedora 44 debug (generic example module only). Other published flavors
+  (Ubuntu vendor/64k/edge/virtual/kvm, Fedora debug OpenZFS build, Debian
+  arm64 RT/cloud/16k cross-build, Rocky RT live build) were verified at
+  metadata discovery/package-resolution level only; live `list`/`fetch`
+  should be run before relying on them. Debian `debug` is debuginfo-only and
+  Fedora/RHEL `uki-virt` is not direct-bootable (both explicit errors).
+- **Fedora/RHEL debug kernels and OpenZFS:** Fedora 44 debug enables
+  `CONFIG_KASAN=y`/`CONFIG_LOCKDEP=y`/`CONFIG_DEBUG_LOCK_ALLOC=y`/
+  `CONFIG_DEBUG_MUTEXES=y`; the non-GPL OpenZFS module build fails at modpost
+  on GPL-only symbols (`mutex_lock_nested`, `lockdep_init_map_type`,
+  `__init_work`, `mutex_lock_interruptible_nested`,
+  `debug_lockdep_rcu_enabled`) and undefined `__asan_*` symbols. The generic
+  `example-kbuild` module builds/boots/loads on the debug kernel. This is a
+  kernel-config/OpenZFS licensing limitation, not a package-resolution failure.
+- **AlmaLinux/RockyLinux RT:** RT packages live in a separate
+  `<major>/RT/<repo_arch>/os` repository, fetched automatically when published.
+  AlmaLinux 9 RT lacks 9p modules, so `/mnt/host` share is unavailable
+  (embedded command/test modes still work). AlmaLinux arm64 has no RT
+  repository; Rocky 8 arm64 has no RT repository. Configured RHEL repositories
+  must include their RT repository URL for `--flavor rt`.
 - **RHEL live access is unverified**; no credentials/subscription were used.
   Only the subscription-gated error path and a local `file://` repository
   fixture were validated.
@@ -1352,11 +1572,11 @@ Blocked/skipped and explicit limitations:
 ```sh
 K=~/workspace/vm/kernel-harness/kernel-harness.py
 for id in \
-    debian-trixie-default-amd64-6.12.117+deb13 \
-    ubuntu-24.04-ga-amd64-6.8.0-163-generic \
-    fedora-44-default-amd64-7.3.11-200.fc44.x86_64 \
-    almalinux-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64 \
-    rocky-9-default-amd64-5.14.0-741.38.1.el9_9.x86_64; do
+    debian-trixie-default-generic-amd64-6.12.117+deb13 \
+    ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic \
+    fedora-44-default-generic-amd64-7.3.11-200.fc44.x86_64 \
+    almalinux-9-default-generic-amd64-5.14.0-741.38.1.el9_9.x86_64 \
+    rocky-9-default-generic-amd64-5.14.0-741.38.1.el9_9.x86_64; do
     $K fetch --id "$id"
     $K build "$id" --label patched --worktree-diff
     $K build "$id" --label base --ref openzfs/master
@@ -1365,6 +1585,16 @@ for id in \
         $K test "$id" --label patched --mode "$mode" --bind 1
         $K test "$id" --label base --mode "$mode" --bind 1 --expect fail
     done
+done
+
+# Flavor examples (old pre-flavor IDs such as
+# ubuntu-24.04-ga-amd64-6.8.0-163-generic still resolve as aliases)
+for id in \
+    debian-trixie-default-rt-amd64-6.12.117+deb13-rt \
+    ubuntu-26.10-ga-realtime-amd64-7.3.0-10-realtime \
+    almalinux-9-default-rt-amd64-5.14.0-741.38.1.el9_9.x86_64+rt; do
+    $K build "$id" --label patched --worktree-diff
+    $K test "$id" --label patched --mode isolcpus --bind 0
 done
 ```
 
@@ -1424,9 +1654,11 @@ $K clean all --yes --include-pinned --include-ssh-keys
   clearly. Unsupported filter/scope combinations fail rather than silently
   ignoring the filter (for `clean all`, unsupported combinations skip that
   scope with a reported note).
-- **`--flavor` (kernels/logs/builds):** matches manifest `flavor` metadata
-  case-insensitively; a missing/empty flavor is treated as `generic` and does
-  not fail (future flavors are accepted as opaque names).
+- **`--flavor` (kernels/logs/builds):** matches the five-field identity/flavor
+  using adapter flavor names and aliases (for example `rt` matches Ubuntu
+  `realtime` and Debian `rt`); legacy manifests with a missing/empty flavor are
+  treated as `generic`. Unknown/unsupported flavor names fail with the
+  supported list rather than silently matching nothing.
 - **`--kernel ID` (logs/builds/kernels/run):** repeatable canonical, legacy or
   custom ID/alias; resolved through extracted manifests/aliases, and logs/build
   directory names match directly as a kernel-prefix fallback when the kernel

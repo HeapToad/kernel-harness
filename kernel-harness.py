@@ -152,6 +152,8 @@ UBUNTU_PKG_PREFIXES = (
     "linux-kbuild-", "linux-base-",
 )
 UBUNTU_EXTRA_PKGS = ("linux-base",)
+UBUNTU_VENDOR_HEADERS_RE = re.compile(
+    r"^linux-(?:[a-z0-9.]+-)*headers-")
 UBUNTU_ABS_PATH_PREFIXES = (
     b"/usr/src/linux-headers-",
     b"/usr/src/linux-hwe-",
@@ -212,9 +214,41 @@ class HarnessError(Exception):
     pass
 
 
-Identity = namedtuple("Identity", "distro release stream arch")
+Identity = namedtuple("Identity", "distro release stream flavor arch")
 KernelRef = namedtuple(
     "KernelRef", "id dir manifest identity canonical_id legacy_ids arg")
+
+DEFAULT_FLAVOR = "generic"
+
+
+def normalize_flavor(value):
+    if value is None:
+        return DEFAULT_FLAVOR
+    text = str(value).strip().lower()
+    return text or DEFAULT_FLAVOR
+
+
+def normalize_identity(values):
+    """Return a five-field Identity from old four-field or new records."""
+    if isinstance(values, Identity):
+        return Identity(values.distro, values.release, values.stream,
+                        normalize_flavor(values.flavor), values.arch)
+    if isinstance(values, dict):
+        if values.get("identity"):
+            return normalize_identity(values["identity"])
+        return Identity(values.get("distro"), values.get("release"),
+                        values.get("stream"),
+                        normalize_flavor(values.get("flavor")),
+                        values.get("arch"))
+    items = list(values or ())
+    if len(items) == 4:
+        distro, release, stream, arch = items
+        return Identity(distro, release, stream, DEFAULT_FLAVOR, arch)
+    if len(items) == 5:
+        distro, release, stream, flavor, arch = items
+        return Identity(distro, release, stream,
+                        normalize_flavor(flavor), arch)
+    fail(f"invalid kernel identity {values!r}; expected 4 or 5 fields")
 
 
 def die(msg):
@@ -250,7 +284,18 @@ def parse_arch_args(values):
     return arches
 
 
-def canonical_kernel_id(distro, release, stream, arch, token):
+def canonical_kernel_id(distro, release, stream, flavor, arch, token):
+    def clean(value):
+        return re.sub(r"[\s/]+", "_", str(value))
+
+    return "-".join([
+        clean(distro), clean(release), clean(stream),
+        clean(normalize_flavor(flavor)), clean(arch), clean(token),
+    ])
+
+
+def legacy_canonical_kernel_id(distro, release, stream, arch, token):
+    """Pre-flavor canonical ID; kept only as a compatibility alias."""
     def clean(value):
         return re.sub(r"[\s/]+", "_", str(value))
 
@@ -1300,7 +1345,7 @@ def find_matching_extraction(data_dir, identity, match_fn, preferred_ids=()):
             km = _load_manifest_file(kernel_dir)
         except HarnessError:
             continue
-        if Identity(*km["identity"]) != identity:
+        if normalize_identity(km["identity"]) != identity:
             continue
         try:
             if not match_fn(km):
@@ -1326,7 +1371,7 @@ def list_identity_extractions(data_dir, identity):
             km = _load_manifest_file(kernel_dir)
         except HarnessError:
             continue
-        if Identity(*km["identity"]) == identity:
+        if normalize_identity(km["identity"]) == identity:
             found.append((kernel_dir, km))
     return found
 
@@ -1464,6 +1509,12 @@ def normalize_manifest(manifest, kernel_dir=None, data_dir=None):
         m["_kernel_dir"] = str(kernel_dir)
     if m.get("schema") is None:
         m["schema"] = 1
+    raw_identity = m.get("identity")
+    identity_flavor = None
+    if isinstance(raw_identity, (list, tuple)) and len(raw_identity) == 5:
+        identity_flavor = normalize_flavor(raw_identity[3])
+    flavor = identity_flavor or DEFAULT_FLAVOR
+    m["flavor"] = flavor
     suite = m.get("suite")
     distro = m.get("distro")
     if not distro:
@@ -1485,6 +1536,15 @@ def normalize_manifest(manifest, kernel_dir=None, data_dir=None):
             raise
     m["arch"] = arch
     m["distro_arch"] = m.get("distro_arch") or arch
+    legacy_ids = [str(name) for name in (m.get("legacy_ids") or [])
+                  if name]
+    old_canonical = m.get("canonical_id")
+    canonical_id = None
+
+    def add_legacy(name):
+        if name and str(name) not in legacy_ids:
+            legacy_ids.append(str(name))
+
     if distro == "debian":
         if m.get("release") is not None and m.get("stream") is not None:
             release = str(m["release"])
@@ -1501,51 +1561,63 @@ def normalize_manifest(manifest, kernel_dir=None, data_dir=None):
                 suffix = str(m["id"])[len(prefix):]
         if suffix is not None:
             m["suffix"] = suffix
-        legacy_ids = list(m.get("legacy_ids") or [])
-        if not legacy_ids and arch == "amd64" and suite and suffix:
-            legacy_ids.append(f"{suite}-{suffix}")
-        canonical_id = m.get("canonical_id")
-        if not canonical_id and suffix:
+        if flavor == DEFAULT_FLAVOR and not legacy_ids and \
+                arch == "amd64" and suite and suffix:
+            add_legacy(f"{suite}-{suffix}")
+        if suffix:
             canonical_id = canonical_kernel_id(
-                "debian", release, stream, arch, suffix)
+                "debian", release, stream, flavor, arch, suffix)
+        elif old_canonical:
+            canonical_id = old_canonical
+        if old_canonical and canonical_id and \
+                old_canonical != canonical_id:
+            add_legacy(old_canonical)
         m["release"] = release
         m["stream"] = stream
-        m["legacy_ids"] = sorted(dict.fromkeys(legacy_ids))
-        m["canonical_id"] = canonical_id
     elif distro == "custom":
         release = str(m.get("release") or m.get("suffix") or
                       physical_id or "custom")
         stream = str(m.get("stream") or "default")
-        legacy_ids = list(m.get("legacy_ids") or [])
-        if physical_id and physical_id not in legacy_ids:
-            legacy_ids.append(physical_id)
+        if physical_id:
+            add_legacy(physical_id)
+        if old_canonical:
+            add_legacy(old_canonical)
         m["release"] = release
         m["stream"] = stream
-        m["legacy_ids"] = sorted(dict.fromkeys(legacy_ids))
-        m.setdefault("canonical_id", None)
+        canonical_id = None
     else:
         release = str(m.get("release") or m.get("suite") or "unknown")
         stream = str(m.get("stream") or "default")
         suffix = m.get("suffix")
-        legacy_ids = list(m.get("legacy_ids") or [])
-        canonical_id = m.get("canonical_id")
-        if not canonical_id and suffix:
+        if suffix:
             canonical_id = canonical_kernel_id(
-                distro, release, stream, arch, suffix)
+                distro, release, stream, flavor, arch, suffix)
+        elif old_canonical:
+            canonical_id = old_canonical
+        if old_canonical and canonical_id and \
+                old_canonical != canonical_id:
+            add_legacy(old_canonical)
         m["release"] = release
         m["stream"] = stream
-        m["legacy_ids"] = sorted(dict.fromkeys(legacy_ids))
-        m["canonical_id"] = canonical_id
+    if physical_id and canonical_id and physical_id != canonical_id:
+        add_legacy(physical_id)
+    suffix = m.get("suffix")
+    if canonical_id and flavor == DEFAULT_FLAVOR and suffix:
+        old_alias = legacy_canonical_kernel_id(
+            distro, release, stream, arch, suffix)
+        if old_alias != canonical_id:
+            add_legacy(old_alias)
     if physical_id:
         m["id"] = physical_id
-    identity = Identity(distro, release, stream, arch)
+    m["legacy_ids"] = sorted(dict.fromkeys(legacy_ids))
+    m["canonical_id"] = canonical_id
+    identity = Identity(distro, release, stream, flavor, arch)
     m["identity"] = list(identity)
     for key in ("vmlinuz", "root", "linux_src", "linux_obj"):
         path = manifest_path(m, key)
         if path is not None:
             m[key] = str(path)
     return m
-
 
 def _load_manifest_file(kernel_dir):
     kernel_dir = Path(kernel_dir)
@@ -1586,7 +1658,7 @@ def _make_kernel_ref(data_dir, kernel_dir, km, arg):
         id=kernel_dir.name,
         dir=Path(kernel_dir),
         manifest=km,
-        identity=Identity(*km["identity"]),
+        identity=normalize_identity(km["identity"]),
         canonical_id=km.get("canonical_id"),
         legacy_ids=list(km.get("legacy_ids") or []),
         arg=arg,
@@ -1695,6 +1767,10 @@ class DistroAdapter:
     name = None
     arches = CANONICAL_ARCHES
     streams = ()
+    flavors = ()
+    flavor_aliases = {}
+    flavor_notes = {}
+    default_flavor = DEFAULT_FLAVOR
 
     def repo_arch(self, arch):
         return canonical_arch(arch)
@@ -1705,7 +1781,56 @@ class DistroAdapter:
     def load_index(self, data_dir, release, stream, arch, refresh=False):
         raise NotImplementedError
 
-    def candidates_for_suite(self, suite, packages, arch="amd64", meta=None):
+    def canonical_flavor(self, value, allow_default=False):
+        if value is None:
+            if allow_default:
+                return self.default_flavor
+            fail(f"flavor is required for {self.name}")
+        raw = str(value).strip().lower()
+        if not raw:
+            if allow_default:
+                return self.default_flavor
+            fail(f"flavor is required for {self.name}")
+        if raw in self.flavor_aliases:
+            raw = self.flavor_aliases[raw]
+        known = set(self.flavors) | set(self.flavor_aliases.values())
+        if raw not in known:
+            extra = ""
+            notes = self.flavor_notes
+            if notes:
+                extra = "; " + "; ".join(
+                    f"{k}: {v}" for k, v in sorted(notes.items()))
+            fail(f"unsupported flavor '{value}' for {self.name}; "
+                 f"supported: {', '.join(self.flavors)}{extra}")
+        return raw
+
+    def canonical_flavors(self, values, allow_default=False):
+        if values is None:
+            return None
+        if isinstance(values, str):
+            values = [values]
+        out = []
+        for value in values:
+            if value is None or not str(value).strip():
+                continue
+            flavor = self.canonical_flavor(value, allow_default=allow_default)
+            if flavor not in out:
+                out.append(flavor)
+        return out or None
+
+    def flavor_unavailable_message(self, flavor, release, stream, arch,
+                                  packages=None, reason=None):
+        label = f"{self.name} {release} {stream} {arch}"
+        note = self.flavor_notes.get(flavor)
+        if reason:
+            return (f"flavor '{flavor}' is not available for {label}: "
+                    f"{reason}")
+        if note:
+            return f"flavor '{flavor}' is not available for {label}: {note}"
+        return f"flavor '{flavor}' is not published for {label}"
+
+    def candidates_for_suite(self, suite, packages, arch="amd64", meta=None,
+                             flavors=None):
         raise NotImplementedError
 
     def compare_candidate_versions(self, va, vb):
@@ -1849,7 +1974,8 @@ def download(url, dst, expected_sha=None, expected_sha512=None, auth=None):
         fail(f"cannot download {url}: {e}")
 
 
-def parse_packages_text(text, prefixes=PKG_PREFIXES, extra=EXTRA_PKGS):
+def parse_packages_text(text, prefixes=PKG_PREFIXES, extra=EXTRA_PKGS,
+                        include_pattern=None):
     wanted = (
         "Package", "Version", "Architecture", "Depends", "Pre-Depends",
         "Provides", "Filename", "Size", "SHA256", "SHA512",
@@ -1860,7 +1986,9 @@ def parse_packages_text(text, prefixes=PKG_PREFIXES, extra=EXTRA_PKGS):
 
     def flush():
         name = fields.get("Package")
-        if name and (name.startswith(prefixes) or name in extra):
+        if name and (name.startswith(prefixes) or name in extra or
+                     (include_pattern is not None and
+                      include_pattern.match(name))):
             entry = {k: fields[k] for k in wanted if k in fields}
             old = packages.get(name)
             if old is not None:
@@ -2098,9 +2226,10 @@ def discover_debian_artifacts(root, staging, arch, suffix,
             for d in sorted(usr_src.iterdir()):
                 if not d.is_dir() or not d.name.startswith("linux-headers-"):
                     continue
-                if d.name.endswith("-common"):
+                if d.name.endswith("-common") or "-common-" in d.name:
                     common_dirs.append(d)
-                elif d.name.endswith(f"-{arch}"):
+                elif d.name.endswith(f"-{arch}") or \
+                        f"-{arch}-" in d.name:
                     arch_dirs.append(d)
                 else:
                     other_header_dirs.append(d)
@@ -2309,6 +2438,7 @@ def build_debian_manifest(cand, target_id, final_dir, staging, records,
     if extracted_at is None:
         extracted_at = fetched
     extracted_at = int(extracted_at)
+    distro_name = str(cand.get("distro") or "debian")
     artifacts = {
         "vmlinuz": disc["vmlinuz_rel"],
         "vmlinuz_link": "vmlinuz",
@@ -2387,14 +2517,16 @@ def build_debian_manifest(cand, target_id, final_dir, staging, records,
         "repo_arch": cand.get("repo_arch") or cand.get("arch"),
         "identity": [
             cand.get("distro") or "debian", cand.get("release"),
-            cand.get("stream"), cand.get("arch"),
+            cand.get("stream"),
+            cand.get("flavor") or "generic",
+            cand.get("arch"),
         ],
         "suite": cand.get("suite"),
         "suffix": cand.get("suffix"),
         "version": cand.get("version"),
         "meta_version": cand.get("meta_version"),
         "kernel_release": disc.get("kernel_release"),
-        "flavor": cand.get("suffix"),
+        "flavor": cand.get("flavor") or "generic",
         "vmlinuz": str(final_dir / "vmlinuz"),
         "root": str(final_dir / "root"),
         "linux_src": str(final_dir / artifacts["linux_src"]),
@@ -2427,10 +2559,24 @@ def build_debian_manifest(cand, target_id, final_dir, staging, records,
     return manifest
 
 
+DEBIAN_FLAVORS = (
+    "generic", "cloud", "rt", "unsigned", "16k", "cloud-unsigned",
+    "rt-unsigned", "16k-unsigned", "debug",
+)
+DEBIAN_FLAVOR_ALIASES = {"dbg": "debug"}
+DEBIAN_FLAVOR_NOTES = {
+    "debug": "Debian publishes debug-symbol packages (linux-image-*-dbg), "
+             "not a bootable debug kernel",
+}
+
+
 class DebianAdapter(DistroAdapter):
     name = "debian"
     arches = CANONICAL_ARCHES
     streams = ("default", "backports")
+    flavors = DEBIAN_FLAVORS
+    flavor_aliases = DEBIAN_FLAVOR_ALIASES
+    flavor_notes = DEBIAN_FLAVOR_NOTES
 
     def repo_arch(self, arch):
         return canonical_arch(arch)
@@ -2548,6 +2694,16 @@ class DebianAdapter(DistroAdapter):
         stream_args = list(stream_args or [])
         for st in stream_args:
             self.validate_stream(st)
+        query_id = getattr(args, "id", None)
+        if query_id and not suite_args and not release_args and not stream_args:
+            parsed = parse_canonical_kernel_id(
+                "debian", query_id, arches=self.arches)
+            if parsed is not None:
+                q_release, q_stream = parsed[0], parsed[1]
+                suite = (q_release if q_stream == "default"
+                         else f"{q_release}-{q_stream}")
+                if suite in REPOS:
+                    return [suite]
         if suite_args:
             for suite in suite_args:
                 if suite not in REPOS:
@@ -2697,76 +2853,234 @@ class DebianAdapter(DistroAdapter):
                 })
             return packages, meta
 
-    def candidates_for_suite(self, suite, packages, arch="amd64", meta=None):
-        arch = canonical_arch(arch)
-        release, stream = self.split_suite(suite)
-        cands = []
-        pattern = re.compile(rf"^linux-image-(.+)-{re.escape(arch)}$")
-        for name, pkg in packages.items():
-            match = pattern.match(name)
-            if not match:
-                continue
-            suffix = match.group(1)
-            if debian_is_excluded_suffix(suffix, arch):
-                continue
-            headers_name = f"linux-headers-{suffix}-{arch}"
-            if headers_name not in packages:
-                continue
-            image_pkg_name = name
+    @staticmethod
+    def _parse_image_package(name, arch):
+        if not name.startswith("linux-image-"):
+            return None
+        rest = name[len("linux-image-"):]
+        if not rest or rest.endswith(("-dbg", "-signed-template")):
+            return None
+        unsigned = rest.endswith("-unsigned")
+        if unsigned:
+            rest = rest[:-len("-unsigned")]
+        build = "generic"
+        if rest.endswith(f"-{arch}-16k"):
+            build = "16k"
+            base = rest[:-len(f"-{arch}-16k")]
+        elif rest.endswith(f"-{arch}"):
+            base = rest[:-len(f"-{arch}")]
+            if base.endswith("-cloud"):
+                build = "cloud"
+                base = base[:-len("-cloud")]
+            elif base.endswith("-rt"):
+                build = "rt"
+                base = base[:-len("-rt")]
+        else:
+            return None
+        if not base or not re.match(r"^\d", base):
+            return None
+        flavor = build if build != "generic" else "generic"
+        if unsigned:
+            flavor = "unsigned" if build == "generic" else f"{build}-unsigned"
+        return {
+            "base_version": base,
+            "build": build,
+            "unsigned": unsigned,
+            "flavor": flavor,
+        }
+
+    @staticmethod
+    def _flavor_package_names(base, build, arch):
+        if build == "16k":
+            token = f"{base}-16k"
+            headers = f"linux-headers-{base}-{arch}-16k"
+            modules = f"linux-modules-{base}-{arch}-16k"
+            kernel_release = f"{base}-{arch}-16k"
+        elif build == "cloud":
+            token = f"{base}-cloud"
+            headers = f"linux-headers-{base}-cloud-{arch}"
+            modules = f"linux-modules-{base}-cloud-{arch}"
+            kernel_release = f"{base}-cloud-{arch}"
+        elif build == "rt":
+            token = f"{base}-rt"
+            headers = f"linux-headers-{base}-rt-{arch}"
+            modules = f"linux-modules-{base}-rt-{arch}"
+            kernel_release = f"{base}-rt-{arch}"
+        else:
+            token = base
+            headers = f"linux-headers-{base}-{arch}"
+            modules = f"linux-modules-{base}-{arch}"
+            kernel_release = f"{base}-{arch}"
+        return token, headers, modules, kernel_release
+
+    def _candidate_from_image(self, name, parsed, packages, release, stream,
+                              arch, meta=None, image_override=None):
+        base = parsed["base_version"]
+        build = parsed["build"]
+        flavor = parsed["flavor"]
+        token, headers_name, modules_name, kernel_release = \
+            self._flavor_package_names(base, build, arch)
+        pkg = packages[name]
+        image_pkg_name = image_override or name
+        if image_override is None:
             for dep, _cons in parse_depends(pkg.get("Depends", "")):
                 if dep.startswith("linux-binary-") and dep in packages:
                     image_pkg_name = dep
                     break
-            img_pkg = packages.get(image_pkg_name, pkg)
-            version = img_pkg.get("Version") or pkg.get("Version", "")
-            meta_version = pkg.get("Version", "")
-            modules_name = f"linux-modules-{suffix}-{arch}"
-            if modules_name not in packages:
-                modules_name = None
-                for src in (pkg, img_pkg):
-                    for dep, _cons in parse_depends(src.get("Depends", "")):
-                        if dep.startswith("linux-modules-") and \
-                                dep in packages:
-                            modules_name = dep
-                            break
-                    if modules_name:
+        img_pkg = packages.get(image_pkg_name, pkg)
+        version = img_pkg.get("Version") or pkg.get("Version", "")
+        meta_version = pkg.get("Version", "")
+        modules_pkg = None
+        if modules_name in packages:
+            modules_pkg = modules_name
+        else:
+            for src in (pkg, img_pkg):
+                for dep, _cons in parse_depends(src.get("Depends", "")):
+                    if not dep.startswith("linux-modules-"):
+                        continue
+                    if dep in packages:
+                        modules_pkg = dep
                         break
-            legacy_ids = []
+                if modules_pkg:
+                    break
+        headers_pkg = packages.get(headers_name)
+        common_name = (f"linux-headers-{base}-common-rt"
+                       if build == "rt" else
+                       f"linux-headers-{base}-common")
+        legacy_ids = []
+        if flavor == "generic":
+            old_cid = legacy_canonical_kernel_id(
+                "debian", release, stream, arch, token)
+            if old_cid:
+                legacy_ids.append(old_cid)
             if arch == "amd64":
-                legacy_ids.append(f"{suite}-{suffix}")
-            cid = canonical_kernel_id(
-                "debian", release, stream, arch, suffix)
-            common_name = f"linux-headers-{suffix}-common"
-            cands.append({
-                "id": cid,
-                "canonical_id": cid,
-                "legacy_id": legacy_ids[0] if legacy_ids else None,
-                "legacy_ids": legacy_ids,
-                "distro": "debian",
-                "release": release,
-                "stream": stream,
-                "arch": arch,
-                "distro_arch": arch,
-                "repo_arch": arch,
-                "suite": suite,
-                "suffix": suffix,
-                "version": version,
-                "meta_version": meta_version,
-                "kernel_release_hint": f"{suffix}-{arch}",
-                "image_meta_pkg": name,
-                "image_pkg": image_pkg_name,
-                "headers_pkg": headers_name,
-                "headers_common_pkg": (
-                    common_name if common_name in packages else None),
-                "modules_pkg": modules_name,
-                "image_size": int_size(img_pkg.get("Size")),
-                "meta_size": int_size(pkg.get("Size")),
-                "headers_size": int_size(packages[headers_name].get("Size")),
-                "packaging": "split" if image_pkg_name != name else "old",
-            })
+                suite = (release if stream == "default"
+                         else f"{release}-{stream}")
+                legacy_ids.append(f"{suite}-{token}")
+        cid = canonical_kernel_id(
+            "debian", release, stream, flavor, arch, token)
+        legacy_ids = sorted(dict.fromkeys(legacy_ids))
+        return {
+            "id": cid,
+            "canonical_id": cid,
+            "legacy_id": legacy_ids[0] if legacy_ids else None,
+            "legacy_ids": legacy_ids,
+            "distro": "debian",
+            "release": release,
+            "stream": stream,
+            "flavor": flavor,
+            "signing": "unsigned" if parsed["unsigned"] else "signed",
+            "arch": arch,
+            "distro_arch": arch,
+            "repo_arch": arch,
+            "suite": (release if stream == "default"
+                      else f"{release}-{stream}"),
+            "suffix": token,
+            "base_version": base,
+            "version": version,
+            "meta_version": meta_version,
+            "kernel_release_hint": kernel_release,
+            "image_meta_pkg": name,
+            "image_pkg": image_pkg_name,
+            "headers_pkg": headers_name,
+            "headers_common_pkg": (
+                common_name if common_name in packages else None),
+            "modules_pkg": modules_pkg,
+            "image_size": int_size(img_pkg.get("Size")),
+            "meta_size": int_size(pkg.get("Size")),
+            "headers_size": int_size(
+                (headers_pkg or {}).get("Size")),
+            "packaging": ("split" if image_pkg_name != name else "old"),
+        }
+
+    def candidates_for_suite(self, suite, packages, arch="amd64", meta=None,
+                             flavors=None):
+        arch = canonical_arch(arch)
+        release, stream = self.split_suite(suite)
+        requested = self.canonical_flavors(flavors)
+        cands = []
+        seen = set()
+        for name in sorted(packages):
+            parsed = self._parse_image_package(name, arch)
+            if parsed is None:
+                continue
+            if requested and parsed["flavor"] not in requested:
+                continue
+            cand = self._candidate_from_image(
+                name, parsed, packages, release, stream, arch, meta)
+            key = (cand["flavor"], cand["image_pkg"], cand["version"])
+            if key not in seen:
+                seen.add(key)
+                cands.append(cand)
+        # Split packaging publishes linux-binary-unsigned-* without a
+        # matching linux-image-*-unsigned meta: derive unsigned selectors.
+        if not requested or any(f.endswith("-unsigned") or f == "unsigned"
+                                for f in requested):
+            for cand in list(cands):
+                if cand["signing"] != "signed":
+                    continue
+                image_name = cand["image_pkg"]
+                if not image_name.startswith("linux-binary-"):
+                    continue
+                rest = image_name[len("linux-binary-"):]
+                unsigned_name = f"linux-binary-unsigned-{rest}"
+                if unsigned_name not in packages:
+                    continue
+                flavor = cand["flavor"]
+                unsigned_flavor = ("unsigned" if flavor == "generic"
+                                   else f"{flavor}-unsigned")
+                if requested and unsigned_flavor not in requested:
+                    continue
+                clone = self._candidate_from_image(
+                    cand["image_meta_pkg"], {
+                        "base_version": cand["base_version"],
+                        "build": (cand["flavor"].replace("-unsigned", "")
+                                  if cand["flavor"] != "generic"
+                                  else "generic"),
+                        "unsigned": True,
+                        "flavor": unsigned_flavor,
+                    }, packages, release, stream, arch, meta,
+                    image_override=unsigned_name)
+                clone["headers_pkg"] = cand["headers_pkg"]
+                clone["headers_common_pkg"] = cand["headers_common_pkg"]
+                clone["headers_size"] = cand["headers_size"]
+                clone["modules_pkg"] = cand["modules_pkg"]
+                key = (clone["flavor"], clone["image_pkg"], clone["version"])
+                if key not in seen:
+                    seen.add(key)
+                    cands.append(clone)
         cands.sort(key=functools.cmp_to_key(
             lambda a, b: self.compare_candidate_versions(
                 a["version"], b["version"])))
+        if requested:
+            missing = [f for f in requested
+                       if not any(c["flavor"] == f for c in cands)]
+            if missing:
+                flavor = missing[0]
+                if flavor == "debug":
+                    has_dbg = any(
+                        n.startswith("linux-image-") and
+                        n.endswith(("-dbg", "-dbg-unsigned"))
+                        for n in packages)
+                    reason = (
+                        "only debug-symbol packages (linux-image-*-dbg) "
+                        "are published; debuginfo is not a bootable kernel"
+                        if has_dbg else None)
+                    fail(self.flavor_unavailable_message(
+                        flavor, release, stream, arch,
+                        packages=packages, reason=reason))
+                if flavor.endswith("16k") or flavor == "16k" or \
+                        flavor == "16k-unsigned":
+                    if arch != "arm64":
+                        fail(self.flavor_unavailable_message(
+                            flavor, release, stream, arch,
+                            reason="16k-page kernels are arm64-only"))
+                available = sorted({c["flavor"] for c in cands})
+                fail(self.flavor_unavailable_message(
+                    flavor, release, stream, arch,
+                    reason=("not published"
+                            + (f"; available: {', '.join(available)}"
+                               if available else ""))))
         return cands
 
     def resolve_packages(self, cand, packages):
@@ -2817,7 +3131,8 @@ class DebianAdapter(DistroAdapter):
             if pkg is None:
                 continue
             if dep.startswith("linux-headers-"):
-                role = ("headers_common" if dep.endswith("-common")
+                role = ("headers_common"
+                        if dep.endswith("-common") or "-common-" in dep
                         else "headers_arch")
             elif dep.startswith("linux-kbuild-"):
                 role = "kbuild"
@@ -2826,12 +3141,17 @@ class DebianAdapter(DistroAdapter):
             else:
                 role = "base"
             add(dep, pkg, role)
-        common_name = f"linux-headers-{cand['suffix']}-common"
+        base_version = cand.get("base_version") or cand["suffix"]
+        common_name = cand.get("headers_common_pkg")
+        if not common_name:
+            common_name = (f"linux-headers-{base_version}-common-rt"
+                           if cand.get("flavor") in ("rt", "rt-unsigned")
+                           else f"linux-headers-{base_version}-common")
         if common_name in packages and common_name not in selected:
             add(common_name, packages[common_name], "headers_common")
         if not any(role == "kbuild" for role in roles.values()):
-            for kname in (f"linux-kbuild-{cand['suffix']}",
-                          f"linux-kbuild-{cand['suffix'].split('.')[0]}"):
+            for kname in (f"linux-kbuild-{base_version}",
+                          f"linux-kbuild-{base_version.split('.')[0]}"):
                 if kname in packages:
                     add(kname, packages[kname], "kbuild")
                     break
@@ -2902,9 +3222,9 @@ class DebianAdapter(DistroAdapter):
 
     def _manifest_matches(self, km, cand, selected, module_info=None):
         want = Identity(cand["distro"], cand["release"], cand["stream"],
+                        cand.get("flavor") or DEFAULT_FLAVOR,
                         cand["arch"])
-        have = Identity(km.get("distro"), km.get("release"),
-                        km.get("stream"), km.get("arch"))
+        have = normalize_identity(km)
         if have != want:
             return False
         versions = {cand.get("version"), cand.get("meta_version")}
@@ -2937,7 +3257,7 @@ class DebianAdapter(DistroAdapter):
         return find_matching_extraction(
             Path(data_dir),
             Identity(cand["distro"], cand["release"], cand["stream"],
-                     cand["arch"]),
+                     cand.get("flavor") or DEFAULT_FLAVOR, cand["arch"]),
             lambda km: self._manifest_matches(
                 km, cand, selected, module_info),
             preferred)
@@ -2946,8 +3266,14 @@ class DebianAdapter(DistroAdapter):
         data_dir = Path(data_dir)
         selected, roles, module_info = self.resolve_packages(cand, packages)
         repo_base = REPOS[cand["suite"]]
-        lock_name = (f"fetch-{cand['distro']}-{cand['release']}-"
-                     f"{cand['stream']}-{cand['arch']}")
+        candidate_identity = Identity(
+            cand["distro"], cand["release"], cand["stream"],
+            cand.get("flavor") or DEFAULT_FLAVOR, cand["arch"])
+        lock_name = (f"fetch-{candidate_identity.distro}-"
+                     f"{candidate_identity.release}-"
+                     f"{candidate_identity.stream}-"
+                     f"{candidate_identity.flavor}-"
+                     f"{candidate_identity.arch}")
         with FileLock(data_dir, lock_name):
             existing = self._find_existing(
                 data_dir, cand, selected, module_info)
@@ -2959,9 +3285,8 @@ class DebianAdapter(DistroAdapter):
             if getattr(args, "force", False) and getattr(args, "id", None):
                 try:
                     ref = resolve_kernel(data_dir, args.id)
-                    if ref.identity == Identity(
-                            cand["distro"], cand["release"],
-                            cand["stream"], cand["arch"]) and \
+                    if normalize_identity(ref.identity) == \
+                            candidate_identity and \
                             (args.id == ref.id or
                              args.id in ref.legacy_ids or
                              args.id == ref.canonical_id):
@@ -3058,9 +3383,17 @@ class DebianAdapter(DistroAdapter):
                 fixed_info = normalize_absolute_text_paths(
                     root, DEBIAN_ABS_PATH_PREFIXES,
                     target_root=target_dir / "root")
+                common_names = []
+                if cand.get("headers_common_pkg"):
+                    common_names.append(cand["headers_common_pkg"])
+                elif cand.get("base_version"):
+                    common_names.append(
+                        f"linux-headers-{cand['base_version']}-common")
                 disc = discover_debian_artifacts(
                     root, staging, cand["arch"], cand["suffix"],
-                    kernel_release_hint=cand.get("kernel_release_hint"))
+                    kernel_release_hint=cand.get("kernel_release_hint"),
+                    headers_arch_names=[cand["headers_pkg"]],
+                    headers_common_names=common_names)
                 hashes = compute_artifact_hashes(disc)
                 fetched = int(time.time())
                 manifest = build_debian_manifest(
@@ -3076,10 +3409,7 @@ class DebianAdapter(DistroAdapter):
                 atomic_install_dir(staging, target_dir, data_dir)
                 installed = True
                 cleanup_previous_identity_extractions(
-                    data_dir,
-                    Identity(cand["distro"], cand["release"],
-                             cand["stream"], cand["arch"]),
-                    target_id)
+                    data_dir, candidate_identity, target_id)
                 fixed = fixed_info["count"]
                 print(f"fetched {target_id} ({cand['version']})")
                 print(f"  vmlinuz:   "
@@ -3345,10 +3675,65 @@ def build_ubuntu_manifest(cand, target_id, final_dir, staging, records,
     return manifest
 
 
+UBUNTU_FLAVOR_SPECS = {
+    "generic": {"token": "generic"},
+    "lowlatency": {"token": "lowlatency"},
+    "realtime": {"token": "realtime"},
+    "unsigned": {"token": "generic", "unsigned": True},
+    "virtual": {"token": "virtual", "accept": ("generic",)},
+    "kvm": {"token": "kvm", "accept": ("generic",)},
+    "edge": {"token": "generic", "accept": ("generic",), "edge": True},
+    "aws": {"token": "aws"},
+    "azure": {"token": "azure"},
+    "gcp": {"token": "gcp"},
+    "oem": {"token": "oem", "series_meta": True},
+    "gke": {"token": "gke"},
+    "ibm": {"token": "ibm"},
+    "oracle": {"token": "oracle"},
+    "nvidia": {"token": "nvidia"},
+    "intel-iotg": {"token": "intel-iotg",
+                   "accept": ("intel-iotg", "generic")},
+    "generic-64k": {"token": "generic-64k"},
+    "lowlatency-64k": {"token": "lowlatency-64k"},
+    "realtime-64k": {"token": "realtime-64k"},
+    "aws-64k": {"token": "aws-64k"},
+    "azure-64k": {"token": "azure-64k"},
+    "azure-fde": {"token": "azure-fde"},
+    "azure-nvidia": {"token": "azure-nvidia"},
+    "gcp-64k": {"token": "gcp-64k"},
+    "gke-64k": {"token": "gke-64k"},
+    "gkeop": {"token": "gkeop"},
+    "vmware": {"token": "vmware"},
+    "raspi": {"token": "raspi"},
+    "raspi-realtime": {"token": "raspi-realtime"},
+    "oracle-64k": {"token": "oracle-64k"},
+    "nvidia-64k": {"token": "nvidia-64k"},
+    "nvidia-lowlatency": {"token": "nvidia-lowlatency"},
+    "nvidia-lowlatency-64k": {"token": "nvidia-lowlatency-64k"},
+    "nvidia-bos": {"token": "nvidia-bos"},
+    "nvidia-bos-64k": {"token": "nvidia-bos-64k"},
+    "bluefield": {"token": "bluefield"},
+    "xilinx-zynqmp": {"token": "xilinx-zynqmp"},
+}
+UBUNTU_FLAVORS = tuple(UBUNTU_FLAVOR_SPECS)
+UBUNTU_FLAVOR_ALIASES = {
+    "rt": "realtime",
+    "rt-64k": "realtime-64k",
+    "cloud": "virtual",
+    "intel": "intel-iotg",
+    "64k": "generic-64k",
+    "generic-64k": "generic-64k",
+}
+UBUNTU_FLAVOR_NOTES = {}
+
+
 class UbuntuAdapter(DistroAdapter):
     name = "ubuntu"
     arches = CANONICAL_ARCHES
     streams = UBUNTU_STREAMS
+    flavors = UBUNTU_FLAVORS
+    flavor_aliases = UBUNTU_FLAVOR_ALIASES
+    flavor_notes = UBUNTU_FLAVOR_NOTES
 
     def repo_arch(self, arch):
         return canonical_arch(arch)
@@ -3461,14 +3846,14 @@ class UbuntuAdapter(DistroAdapter):
             self.validate_stream(stream_args[0])
         query_id = getattr(args, "id", None)
         if query_id:
-            m = re.match(
-                r"^ubuntu-([^-]+)-(ga|hwe|backports)-(amd64|arm64)-(.+)$",
-                str(query_id))
-            if not m:
+            parsed_id = parse_canonical_kernel_id(
+                "ubuntu", query_id, arches=CANONICAL_ARCHES)
+            if parsed_id is None:
                 fail(f"invalid Ubuntu kernel id '{query_id}'; expected "
-                     f"ubuntu-<release>-<stream>-<arch>-<kernel-release>")
-            id_release, id_stream, id_arch = m.group(1), m.group(2), \
-                m.group(3)
+                     f"ubuntu-<release>-<stream>-<flavor>-<arch>-"
+                     f"<kernel-release> (legacy IDs omit flavor)")
+            id_release, id_stream, _id_flavor, id_arch, _id_token = \
+                parsed_id
             arch_args = parse_arch_args(getattr(args, "arch", None))
             if arch_args and arch_args[0] != id_arch:
                 fail(f"kernel id '{query_id}' is for arch {id_arch}, "
@@ -3648,7 +4033,8 @@ class UbuntuAdapter(DistroAdapter):
         except Exception as e:
             fail(f"cannot decompress {packages_url}: {e}")
         packages = parse_packages_text(
-            text, prefixes=UBUNTU_PKG_PREFIXES, extra=UBUNTU_EXTRA_PKGS)
+            text, prefixes=UBUNTU_PKG_PREFIXES, extra=UBUNTU_EXTRA_PKGS,
+            include_pattern=UBUNTU_VENDOR_HEADERS_RE)
         sig = _verify_ubuntu_release_signature(
             inrelease_bytes, release_bytes, release_gpg_bytes)
         source = {
@@ -3845,53 +4231,64 @@ class UbuntuAdapter(DistroAdapter):
     @staticmethod
     def _image_info(name):
         m = re.match(
-            r"^linux-image-(unsigned-)?(\d+\.\d+\.\d+-\d+)-generic$",
+            r"^linux-image-(unsigned-)?(\d+\.\d+\.\d+-\d+)-(.+)$",
             name)
         if not m:
             return None
         return ("unsigned" if m.group(1) else "signed",
-                m.group(2) + "-generic")
+                m.group(2) + "-" + m.group(3), m.group(3))
 
-    def _resolve_image_meta(self, meta_name, packages, release, stream):
+    @staticmethod
+    def _pocket_ok(pkg, stream):
+        if stream != "backports":
+            return True
+        return "backports" in (pkg.get("_pockets") or [])
+
+    def _resolve_image_meta(self, meta_name, packages, release, stream,
+                            accept=None):
         meta_pkg = packages.get(meta_name)
         if meta_pkg is None:
             return None
-        if stream == "backports" and "backports" not in (
-                meta_pkg.get("_pockets") or []):
+        if not self._pocket_ok(meta_pkg, stream):
             return None
+        if accept is not None and isinstance(accept, str):
+            accept = (accept,)
         candidates = []
         visited = set()
         frontier = [(meta_name, meta_pkg, 0)]
         while frontier:
             cur_name, cur_pkg, depth = frontier.pop(0)
-            if cur_name in visited or depth > 4:
+            if cur_name in visited or depth > 6:
                 continue
             visited.add(cur_name)
             for group in parse_depends_groups(cur_pkg.get("Depends", "")):
-                chosen = None
+                concrete = []
                 for dep_name, cons in group:
-                    if not re.match(
-                            r"^linux-image-(?:unsigned-)?"
-                            r"\d+\.\d+\.\d+-\d+-generic$", dep_name):
+                    info = self._image_info(dep_name)
+                    if info is None:
                         continue
                     pkg = resolve_pkg_for(dep_name, cons, packages)
                     if pkg is None:
                         continue
-                    if stream == "backports" and "backports" not in (
-                            pkg.get("_pockets") or []):
+                    if not self._pocket_ok(pkg, stream):
                         continue
-                    chosen = (dep_name, pkg)
-                    break
-                if chosen is not None:
-                    candidates.append(chosen)
+                    if accept is not None and info[2] not in accept:
+                        continue
+                    concrete.append((dep_name, pkg))
+                if concrete:
+                    candidates.extend(concrete)
                     continue
                 for dep_name, _cons in group:
-                    if dep_name.startswith("linux-image-generic-") and \
-                            dep_name in packages and \
-                            dep_name != meta_name and \
-                            not dep_name.endswith(("-edge", "-64k")):
-                        frontier.append(
-                            (dep_name, packages[dep_name], depth + 1))
+                    if not dep_name.startswith("linux-image-"):
+                        continue
+                    if dep_name.startswith("linux-image-uc-"):
+                        continue
+                    if self._image_info(dep_name) is not None:
+                        continue
+                    if dep_name in packages and dep_name not in visited:
+                        dep_pkg = packages[dep_name]
+                        if self._pocket_ok(dep_pkg, stream):
+                            frontier.append((dep_name, dep_pkg, depth + 1))
                         break
         if not candidates:
             return None
@@ -3903,38 +4300,73 @@ class UbuntuAdapter(DistroAdapter):
         return None
 
     def _resolve_headers(self, headers_meta_name, image_kernel_release,
-                         packages, stream):
-        hmeta = packages.get(headers_meta_name)
-        if hmeta is None:
-            fail(f"missing Ubuntu headers meta package "
-                 f"'{headers_meta_name}' for kernel "
-                 f"{image_kernel_release}")
-        if stream == "backports" and "backports" not in (
-                hmeta.get("_pockets") or []):
-            fail(f"Ubuntu headers meta '{headers_meta_name}' is not in "
-                 f"the backports pocket")
-        headers_arch = None
-        for group in parse_depends_groups(hmeta.get("Depends", "")):
-            for dep_name, cons in group:
-                if not re.match(
-                        r"^linux-headers-\d+\.\d+\.\d+-\d+-generic$",
-                        dep_name):
-                    continue
-                pkg = resolve_pkg_for(dep_name, cons, packages)
-                if pkg is None:
-                    continue
-                headers_arch = (dep_name, pkg)
-                break
-            if headers_arch:
-                break
+                         packages, stream, direct=False):
+        headers_meta = None
+        if not direct:
+            headers_meta = packages.get(headers_meta_name)
+            if headers_meta is None:
+                fail(f"missing Ubuntu headers meta package "
+                     f"'{headers_meta_name}' for kernel "
+                     f"{image_kernel_release}")
+            if not self._pocket_ok(headers_meta, stream):
+                fail(f"Ubuntu headers meta '{headers_meta_name}' is not in "
+                     f"the backports pocket")
         expected = f"linux-headers-{image_kernel_release}"
-        if headers_arch is None:
+        headers_arch = None
+        visited = set()
+        queue = []
+        if direct:
+            queue.append((expected, 0))
+        else:
+            queue.append((headers_meta_name, 0))
+        while queue and headers_arch is None:
+            cur_name, depth = queue.pop(0)
+            if cur_name in visited or depth > 6:
+                continue
+            visited.add(cur_name)
+            if cur_name.startswith("linux-headers-") and cur_name == expected:
+                pkg = packages.get(cur_name)
+                if pkg is not None and self._pocket_ok(pkg, stream):
+                    headers_arch = (cur_name, pkg)
+                    break
+            cur_pkg = packages.get(cur_name)
+            if cur_pkg is None:
+                continue
+            if not self._pocket_ok(cur_pkg, stream):
+                continue
+            for group in parse_depends_groups(cur_pkg.get("Depends", "")):
+                for dep_name, cons in group:
+                    if dep_name == expected:
+                        pkg = resolve_pkg_for(dep_name, cons, packages)
+                        if pkg is not None and self._pocket_ok(pkg, stream):
+                            headers_arch = (dep_name, pkg)
+                            break
+                if headers_arch:
+                    break
+                for dep_name, _cons in group:
+                    if dep_name in visited or dep_name not in packages:
+                        continue
+                    if not (dep_name.startswith("linux-headers-") or
+                            (dep_name.startswith("linux-") and
+                             "headers-" in dep_name)):
+                        continue
+                    if re.match(r"^linux-(?:.*-)?headers-\d+\.\d+\.\d+-\d+",
+                                dep_name):
+                        continue
+                    pkg = packages[dep_name]
+                    if self._pocket_ok(pkg, stream):
+                        queue.append((dep_name, depth + 1))
+        if headers_arch is None and direct:
             pkg = packages.get(expected)
-            if pkg is not None:
+            if pkg is not None and self._pocket_ok(pkg, stream):
                 headers_arch = (expected, pkg)
         if headers_arch is None:
+            if direct or headers_meta is None:
+                fail(f"missing Ubuntu headers package '{expected}' for "
+                     f"kernel {image_kernel_release}")
             fail(f"cannot resolve concrete headers package for "
-                 f"'{headers_meta_name}' (kernel {image_kernel_release})")
+                 f"'{headers_meta_name}' (kernel {image_kernel_release}; "
+                 f"expected {expected})")
         headers_name, headers_pkg = headers_arch
         if headers_name != expected:
             fail(f"Ubuntu headers meta '{headers_meta_name}' resolves to "
@@ -3945,27 +4377,32 @@ class UbuntuAdapter(DistroAdapter):
             for dep_name, cons in group:
                 if dep_name == headers_name:
                     continue
-                is_common = (
-                    (dep_name.startswith("linux-headers-") and
-                     not dep_name.endswith("-generic")) or
-                    (dep_name.startswith("linux-hwe-") and
-                     "-headers-" in dep_name))
-                if not is_common:
+                if not (dep_name.startswith("linux-headers-") or
+                        (dep_name.startswith("linux-") and
+                         "headers-" in dep_name)):
                     continue
                 pkg = resolve_pkg_for(dep_name, cons, packages)
                 if pkg is None:
+                    continue
+                if not self._pocket_ok(pkg, stream):
                     continue
                 common = (dep_name, pkg)
                 break
             if common:
                 break
         if common is None:
-            base = image_kernel_release[:-len("-generic")]
+            base = image_kernel_release
+            if "-" in base:
+                base = base.rsplit("-", 1)[0]
             minor = ".".join(base.split(".")[:2])
-            for name in (f"linux-headers-{base}",
-                         f"linux-hwe-{minor}-headers-{base}"):
+            tail = image_kernel_release
+            base_guess = tail
+            candidates = [f"linux-headers-{base}",
+                          f"linux-hwe-{minor}-headers-{base}",
+                          f"linux-{base_guess}-headers-{base}"]
+            for name in candidates:
                 pkg = packages.get(name)
-                if pkg is not None:
+                if pkg is not None and self._pocket_ok(pkg, stream):
                     common = (name, pkg)
                     break
         if common is None:
@@ -3974,11 +4411,16 @@ class UbuntuAdapter(DistroAdapter):
         return headers_name, headers_pkg, common[0], common[1]
 
     def _resolve_modules(self, image_name, image_pkg, meta_pkg,
-                         kernel_release, packages):
+                         kernel_release, packages, stream="ga"):
         modules_name = f"linux-modules-{kernel_release}"
         modules_pkg = packages.get(modules_name)
+        if modules_pkg is not None and \
+                not self._pocket_ok(modules_pkg, stream):
+            modules_pkg = None
         if modules_pkg is None:
             for src_pkg in (image_pkg, meta_pkg):
+                if not isinstance(src_pkg, dict):
+                    continue
                 for group in parse_depends_groups(
                         src_pkg.get("Depends", "")):
                     for dep_name, cons in group:
@@ -3987,7 +4429,8 @@ class UbuntuAdapter(DistroAdapter):
                         if dep_name != modules_name:
                             continue
                         pkg = resolve_pkg_for(dep_name, cons, packages)
-                        if pkg is not None:
+                        if pkg is not None and \
+                                self._pocket_ok(pkg, stream):
                             modules_pkg = pkg
                             break
                     if modules_pkg:
@@ -3999,12 +4442,17 @@ class UbuntuAdapter(DistroAdapter):
                  f"{image_name}")
         extra_name = f"linux-modules-extra-{kernel_release}"
         extra_pkg = packages.get(extra_name)
+        if extra_pkg is not None and \
+                not self._pocket_ok(extra_pkg, stream):
+            extra_pkg = None
         return (modules_name, modules_pkg,
                 (extra_name, extra_pkg) if extra_pkg is not None else None)
 
     @staticmethod
     def _resolve_base(image_pkg, meta_pkg, packages):
         for src_pkg in (image_pkg, meta_pkg):
+            if not isinstance(src_pkg, dict):
+                continue
             for group in parse_depends_groups(src_pkg.get("Depends", "")):
                 for dep_name, cons in group:
                     if dep_name != "linux-base":
@@ -4015,45 +4463,77 @@ class UbuntuAdapter(DistroAdapter):
         return None
 
     def _build_candidate(self, release, stream, arch, series_codename,
-                         packages, meta_name, headers_meta_name):
-        resolved = self._resolve_image_meta(
-            meta_name, packages, release, stream)
-        if resolved is None:
-            return None
-        meta_pkg, (image_name, image_pkg) = resolved
+                         packages, meta_name, headers_meta_name, flavor,
+                         image_name=None, image_pkg=None, meta_pkg=None,
+                         direct_headers=False):
+        if image_name is None:
+            spec = UBUNTU_FLAVOR_SPECS.get(flavor, {})
+            accept = tuple(spec.get("accept") or
+                           (spec.get("token", flavor),))
+            if flavor == "unsigned":
+                accept = ("generic",)
+            resolved = self._resolve_image_meta(
+                meta_name, packages, release, stream, accept=accept)
+            if resolved is None:
+                return None
+            meta_pkg, (image_name, image_pkg) = resolved
         info = self._image_info(image_name)
         if info is None:
             fail(f"unexpected Ubuntu image package name '{image_name}'")
-        signing, kernel_release = info
+        signing, kernel_release, concrete_token = info
+        if flavor == "unsigned":
+            unsigned_name = (f"linux-image-unsigned-{kernel_release}"
+                             if not image_name.startswith(
+                                 "linux-image-unsigned-")
+                             else image_name)
+            unsigned_pkg = packages.get(unsigned_name)
+            if unsigned_pkg is None or not self._pocket_ok(
+                    unsigned_pkg, stream):
+                fail(f"flavor 'unsigned' has no unsigned kernel image "
+                     f"package '{unsigned_name}' for {kernel_release}")
+            image_name, image_pkg = unsigned_name, unsigned_pkg
+            signing = "unsigned"
+        elif flavor in ("virtual", "kvm", "edge", "intel-iotg") and \
+                concrete_token == "generic":
+            signing = "unsigned" if image_name.startswith(
+                "linux-image-unsigned-") else "signed"
         headers_name, headers_pkg, common_name, common_pkg = \
             self._resolve_headers(headers_meta_name, kernel_release,
-                                  packages, stream)
+                                  packages, stream,
+                                  direct=direct_headers)
         modules_name, modules_pkg, modules_extra = self._resolve_modules(
-            image_name, image_pkg, meta_pkg, kernel_release, packages)
+            image_name, image_pkg, meta_pkg, kernel_release, packages,
+            stream=stream)
         base = self._resolve_base(image_pkg, meta_pkg, packages)
-        version = image_pkg.get("Version") or meta_pkg.get("Version") or ""
-        meta_version = meta_pkg.get("Version") or version
+        version = image_pkg.get("Version") or \
+            (meta_pkg or {}).get("Version") or ""
+        meta_version = (meta_pkg or {}).get("Version") or version
         cid = canonical_kernel_id(
-            "ubuntu", release, stream, arch, kernel_release)
+            "ubuntu", release, stream, flavor, arch, kernel_release)
+        legacy_ids = []
+        if flavor == DEFAULT_FLAVOR:
+            legacy_ids.append(legacy_canonical_kernel_id(
+                "ubuntu", release, stream, arch, kernel_release))
+        legacy_ids = sorted(x for x in set(legacy_ids) if x)
         return {
             "id": cid,
             "canonical_id": cid,
-            "legacy_id": None,
-            "legacy_ids": [],
+            "legacy_id": legacy_ids[0] if legacy_ids else None,
+            "legacy_ids": legacy_ids,
             "distro": "ubuntu",
             "release": release,
             "stream": stream,
+            "flavor": flavor,
+            "signing": signing,
             "arch": arch,
             "distro_arch": arch,
             "repo_arch": arch,
             "suite": f"{release}-{stream}",
             "series": series_codename,
             "suffix": kernel_release,
-            "flavor": "generic",
             "kernel_release_hint": kernel_release,
             "version": version,
             "meta_version": meta_version,
-            "signing": signing,
             "image_meta_pkg": meta_name,
             "image_pkg": image_name,
             "headers_meta_pkg": headers_meta_name,
@@ -4065,7 +4545,7 @@ class UbuntuAdapter(DistroAdapter):
             "modules_extra_present": modules_extra is not None,
             "base_pkg": base[0] if base else None,
             "image_size": int_size(image_pkg.get("Size")),
-            "meta_size": int_size(meta_pkg.get("Size")),
+            "meta_size": int_size((meta_pkg or {}).get("Size")),
             "headers_size": (int_size(headers_pkg.get("Size")) +
                              int_size(common_pkg.get("Size"))),
             "headers_arch_size": int_size(headers_pkg.get("Size")),
@@ -4075,197 +4555,199 @@ class UbuntuAdapter(DistroAdapter):
                                    if modules_extra else 0),
         }
 
-    def candidates_for_suite(self, suite, packages, arch="amd64", meta=None):
+    def _flavor_meta_names(self, flavor, packages, release, stream):
+        spec = UBUNTU_FLAVOR_SPECS.get(flavor, {"token": flavor})
+        token = spec.get("token", flavor)
+        names = []
+        if flavor == "edge":
+            names.extend([
+                f"linux-image-{token}-hwe-{release}-edge",
+                f"linux-image-{token}-edge",
+            ])
+        elif stream == "ga":
+            names.append(f"linux-image-{token}")
+        elif stream == "hwe":
+            names.append(f"linux-image-{token}-hwe-{release}")
+        elif stream == "backports":
+            names.extend([
+                f"linux-image-{token}",
+                f"linux-image-{token}-hwe-{release}",
+            ])
+        if spec.get("series_meta") or not any(n in packages for n in names):
+            series = []
+            pat = re.compile(
+                rf"^linux-image-{re.escape(token)}-(\d+\.\d+)$")
+            for name in packages:
+                if pat.match(name):
+                    series.append(name)
+            try:
+                series.sort(key=functools.cmp_to_key(
+                    lambda a, b: self.compare_candidate_versions(
+                        packages[a].get("Version", ""),
+                        packages[b].get("Version", ""))), reverse=True)
+            except (HarnessError, ValueError):
+                series.sort(reverse=True)
+            names.extend(series)
+        seen = []
+        for name in names:
+            if name and name not in seen:
+                seen.append(name)
+        return seen
+
+    def _flavor_candidates(self, release, stream, arch, series_codename,
+                           packages, flavor, explicit=False):
+        names = self._flavor_meta_names(flavor, packages, release, stream)
+        if not names:
+            return []
+        out = []
+        seen = set()
+        last_error = None
+        for meta_name in names:
+            if meta_name not in packages:
+                continue
+            if not self._pocket_ok(packages[meta_name], stream):
+                continue
+            headers_meta = "linux-headers-" + meta_name[len("linux-image-"):]
+            try:
+                cand = self._build_candidate(
+                    release, stream, arch, series_codename, packages,
+                    meta_name, headers_meta, flavor)
+            except HarnessError as e:
+                last_error = e
+                if stream == "backports" and flavor == DEFAULT_FLAVOR:
+                    # Try the next meta candidate; fail if none resolves.
+                    continue
+                if not explicit and len(names) > 1:
+                    continue
+                raise
+            if cand is None:
+                continue
+            key = (cand["kernel_release_hint"], cand["image_pkg"])
+            if key not in seen:
+                seen.add(key)
+                out.append(cand)
+            if stream not in ("backports",) and not \
+                    UBUNTU_FLAVOR_SPECS.get(flavor, {}).get("series_meta"):
+                break
+            if UBUNTU_FLAVOR_SPECS.get(flavor, {}).get("series_meta"):
+                break
+        if not out and last_error is not None and explicit:
+            raise last_error
+        return out
+
+    def candidates_for_suite(self, suite, packages, arch="amd64", meta=None,
+                             flavors=None):
         arch = canonical_arch(arch)
         release, stream = self.split_suite(suite)
         meta = meta or {}
         series_codename = meta.get("series")
         if not series_codename:
             fail(f"missing Ubuntu series metadata for suite '{suite}'")
-        if stream == "ga":
-            meta_name = "linux-image-generic"
-            headers_meta = "linux-headers-generic"
-            if meta_name not in packages:
+        requested = self.canonical_flavors(flavors)
+        if requested is None:
+            flavor_list = list(UBUNTU_FLAVORS)
+        else:
+            flavor_list = requested
+        candidates = []
+        failures = []
+        for flavor in flavor_list:
+            try:
+                cands = self._flavor_candidates(
+                    release, stream, arch, series_codename, packages,
+                    flavor, explicit=bool(requested))
+            except HarnessError as e:
+                failures.append((flavor, str(e)))
+                continue
+            if not cands:
+                failures.append((flavor, self.flavor_unavailable_message(
+                    flavor, release, stream, arch)))
+                continue
+            candidates.extend(cands)
+        if requested and failures:
+            fail(failures[0][1])
+        if stream == "ga" and not requested:
+            generic_fail = [m for f, m in failures if f == "generic"]
+            if not any(c["flavor"] == "generic" for c in candidates):
+                if generic_fail:
+                    fail(generic_fail[0])
                 fail(f"Ubuntu GA meta package 'linux-image-generic' is "
-                     f"missing from index for {release} "
-                     f"({series_codename})")
-            cand = self._build_candidate(
-                release, stream, arch, series_codename, packages,
-                meta_name, headers_meta)
-            if cand is None:
-                fail(f"cannot resolve Ubuntu GA kernel meta "
-                     f"'linux-image-generic' for {release} "
-                     f"({series_codename})")
-            return [cand]
-        if stream == "hwe":
-            image_meta = f"linux-image-generic-hwe-{release}"
-            headers_meta = f"linux-headers-generic-hwe-{release}"
-            if image_meta not in packages:
-                fail(f"stream 'hwe' is not published for ubuntu {release} "
-                     f"({series_codename}): missing exact-series meta "
-                     f"package '{image_meta}' (cross-series HWE metas are "
-                     f"ignored)")
-            cand = self._build_candidate(
-                release, stream, arch, series_codename, packages,
-                image_meta, headers_meta)
-            if cand is None:
+                     f"missing from index for {release} ({series_codename})")
+        if stream == "hwe" and not requested:
+            if not any(c["flavor"] == "generic" for c in candidates):
+                image_meta = f"linux-image-generic-hwe-{release}"
+                if image_meta not in packages:
+                    fail(f"stream 'hwe' is not published for ubuntu "
+                         f"{release} ({series_codename}): missing "
+                         f"exact-series meta package '{image_meta}' "
+                         f"(cross-series HWE metas are ignored)")
                 fail(f"stream 'hwe' is not published for ubuntu {release} "
                      f"({series_codename}): exact-series meta package "
                      f"'{image_meta}' does not resolve to a kernel")
-            return [cand]
-        if stream == "backports":
-            candidates = []
-            for image_meta, headers_meta in (
-                    ("linux-image-generic", "linux-headers-generic"),
-                    (f"linux-image-generic-hwe-{release}",
-                     f"linux-headers-generic-hwe-{release}")):
-                if image_meta in packages and "backports" in (
-                        packages[image_meta].get("_pockets") or []):
-                    cand = self._build_candidate(
-                        release, stream, arch, series_codename, packages,
-                        image_meta, headers_meta)
-                    if cand is not None:
-                        candidates.append(cand)
-            if not candidates:
-                backports_any = any(
-                    "backports" in (pkg.get("_pockets") or [])
-                    for name, pkg in packages.items()
-                    if name.startswith(("linux-image-", "linux-headers-",
-                                        "linux-modules-")))
-                if not backports_any:
-                    fail(f"stream 'backports' is not published for ubuntu "
-                         f"{release} ({series_codename}): no kernel packages "
-                         f"in {series_codename}-backports")
+        if stream == "backports" and not candidates:
+            backports_any = any(
+                "backports" in (pkg.get("_pockets") or [])
+                for name, pkg in packages.items()
+                if name.startswith(("linux-image-", "linux-headers-",
+                                    "linux-modules-")))
+            if not backports_any:
                 fail(f"stream 'backports' is not published for ubuntu "
-                     f"{release} ({series_codename}): backports kernel "
-                     f"packages are present but no supported GA/HWE meta "
-                     f"could be resolved")
+                     f"{release} ({series_codename}): no kernel packages "
+                     f"in {series_codename}-backports")
+            fail(f"stream 'backports' is not published for ubuntu "
+                 f"{release} ({series_codename}): backports kernel "
+                 f"packages are present but no supported GA/HWE meta "
+                 f"could be resolved")
+        if not candidates:
+            if failures:
+                fail(failures[0][1])
+            fail(f"no supported Ubuntu kernels found for {release} "
+                 f"{stream} {arch} ({series_codename})")
+        if stream == "backports":
             candidates.sort(key=functools.cmp_to_key(
                 lambda a, b: self.compare_candidate_versions(
                     a["version"], b["version"])))
-            return candidates
-        fail(f"stream '{stream}' is not published for ubuntu")
+        return candidates
 
-    def resolve_pinned_candidate(self, suite, packages, arch, meta, query_id):
-        m = re.match(
-            r"^ubuntu-([^-]+)-(ga|hwe|backports)-(amd64|arm64)-(.+)$",
-            str(query_id or ""))
-        if not m:
+    def resolve_pinned_candidate(self, suite, packages, arch, meta,
+                                 query_id):
+        parsed = parse_canonical_kernel_id(
+            "ubuntu", query_id, arches=CANONICAL_ARCHES)
+        if parsed is None:
             return None
-        q_release, q_stream, q_arch, kernel_release = (
-            m.group(1), m.group(2), m.group(3), m.group(4))
+        q_release, q_stream, q_flavor, q_arch, kernel_release = parsed
         release, stream = self.split_suite(suite)
         arch = canonical_arch(arch)
         if (q_release != str(release) or q_stream != stream or
                 q_arch != arch):
             return None
-
-        def pocket_ok(pkg):
-            pockets = list(pkg.get("_pockets") or [])
-            if stream == "backports":
-                return "backports" in pockets
-            return (not pockets or any(
-                p in ("release", "updates", "security") for p in pockets))
-
+        flavor = self.canonical_flavor(q_flavor)
         image_name = None
         image_pkg = None
-        for candidate in (
-                f"linux-image-{kernel_release}",
-                f"linux-image-unsigned-{kernel_release}"):
+        candidates = (
+            [f"linux-image-unsigned-{kernel_release}"]
+            if flavor == "unsigned" else
+            [f"linux-image-{kernel_release}",
+             f"linux-image-unsigned-{kernel_release}"])
+        for candidate in candidates:
             pkg = packages.get(candidate)
-            if pkg is not None and pocket_ok(pkg):
+            if pkg is not None and self._pocket_ok(pkg, stream):
                 image_name, image_pkg = candidate, pkg
                 break
         if image_pkg is None:
             return None
         headers_name = f"linux-headers-{kernel_release}"
         headers_pkg = packages.get(headers_name)
-        if headers_pkg is None or not pocket_ok(headers_pkg):
+        if headers_pkg is None or not self._pocket_ok(headers_pkg, stream):
             return None
-        common_name = None
-        common_pkg = None
-        for group in parse_depends_groups(headers_pkg.get("Depends", "")):
-            for dep_name, cons in group:
-                if dep_name == headers_name:
-                    continue
-                is_common = (
-                    (dep_name.startswith("linux-headers-") and
-                     not dep_name.endswith("-generic")) or
-                    (dep_name.startswith("linux-hwe-") and
-                     "-headers-" in dep_name))
-                if not is_common:
-                    continue
-                pkg = resolve_pkg_for(dep_name, cons, packages)
-                if pkg is not None:
-                    common_name, common_pkg = dep_name, pkg
-                    break
-            if common_pkg is not None:
-                break
-        if common_pkg is None:
-            base = (kernel_release[:-len("-generic")]
-                    if kernel_release.endswith("-generic")
-                    else kernel_release)
-            minor = ".".join(base.split(".")[:2])
-            for name in (f"linux-headers-{base}",
-                         f"linux-hwe-{minor}-headers-{base}"):
-                pkg = packages.get(name)
-                if pkg is not None and pocket_ok(pkg):
-                    common_name, common_pkg = name, pkg
-                    break
-        if common_pkg is None:
+        try:
+            cand = self._build_candidate(
+                release, stream, arch, (meta or {}).get("series"),
+                packages, None, None, flavor,
+                image_name=image_name, image_pkg=image_pkg,
+                meta_pkg=None, direct_headers=True)
+        except HarnessError:
             return None
-        modules_name = f"linux-modules-{kernel_release}"
-        modules_pkg = packages.get(modules_name)
-        if modules_pkg is None or not pocket_ok(modules_pkg):
-            return None
-        extra_name = f"linux-modules-extra-{kernel_release}"
-        extra_pkg = packages.get(extra_name)
-        if extra_pkg is not None and not pocket_ok(extra_pkg):
-            extra_pkg = None
-        base = self._resolve_base(image_pkg, headers_pkg, packages)
-        signing = ("unsigned" if "-unsigned-" in image_name
-                   else "signed")
-        version = image_pkg.get("Version") or ""
-        cid = canonical_kernel_id(
-            "ubuntu", release, stream, arch, kernel_release)
-        return {
-            "id": cid,
-            "canonical_id": cid,
-            "legacy_id": None,
-            "legacy_ids": [],
-            "distro": "ubuntu",
-            "release": release,
-            "stream": stream,
-            "arch": arch,
-            "distro_arch": arch,
-            "repo_arch": arch,
-            "suite": f"{release}-{stream}",
-            "series": (meta or {}).get("series"),
-            "suffix": kernel_release,
-            "flavor": "generic",
-            "kernel_release_hint": kernel_release,
-            "version": version,
-            "meta_version": version,
-            "signing": signing,
-            "image_meta_pkg": None,
-            "image_pkg": image_name,
-            "headers_meta_pkg": None,
-            "headers_pkg": headers_name,
-            "headers_common_pkg": common_name,
-            "modules_pkg": modules_name,
-            "modules_extra_pkg": (extra_name if extra_pkg else None),
-            "modules_extra_present": extra_pkg is not None,
-            "base_pkg": base[0] if base else None,
-            "image_size": int_size(image_pkg.get("Size")),
-            "meta_size": 0,
-            "headers_size": (int_size(headers_pkg.get("Size")) +
-                             int_size(common_pkg.get("Size"))),
-            "headers_arch_size": int_size(headers_pkg.get("Size")),
-            "headers_common_size": int_size(common_pkg.get("Size")),
-            "modules_size": int_size(modules_pkg.get("Size")),
-            "modules_extra_size": (int_size(extra_pkg.get("Size"))
-                                   if extra_pkg else 0),
-        }
+        return cand
 
     def resolve_packages(self, cand, packages):
         selected = {}
@@ -4379,9 +4861,9 @@ class UbuntuAdapter(DistroAdapter):
 
     def _manifest_matches(self, km, cand, selected, module_records):
         want = Identity(cand["distro"], cand["release"], cand["stream"],
+                        cand.get("flavor") or DEFAULT_FLAVOR,
                         cand["arch"])
-        have = Identity(km.get("distro"), km.get("release"),
-                        km.get("stream"), km.get("arch"))
+        have = normalize_identity(km)
         if have != want:
             return False
         versions = {cand.get("version"), cand.get("meta_version")}
@@ -4421,7 +4903,7 @@ class UbuntuAdapter(DistroAdapter):
         return find_matching_extraction(
             Path(data_dir),
             Identity(cand["distro"], cand["release"], cand["stream"],
-                     cand["arch"]),
+                     cand.get("flavor") or DEFAULT_FLAVOR, cand["arch"]),
             lambda km: self._manifest_matches(
                 km, cand, selected, module_records),
             preferred)
@@ -4435,8 +4917,14 @@ class UbuntuAdapter(DistroAdapter):
             source_meta = meta["source"]
         repo_base = (source_meta.get("repository") or
                      self.repo_base(cand["arch"]))
-        lock_name = (f"fetch-{cand['distro']}-{cand['release']}-"
-                     f"{cand['stream']}-{cand['arch']}")
+        candidate_identity = Identity(
+            cand["distro"], cand["release"], cand["stream"],
+            cand.get("flavor") or DEFAULT_FLAVOR, cand["arch"])
+        lock_name = (f"fetch-{candidate_identity.distro}-"
+                     f"{candidate_identity.release}-"
+                     f"{candidate_identity.stream}-"
+                     f"{candidate_identity.flavor}-"
+                     f"{candidate_identity.arch}")
         with FileLock(data_dir, lock_name):
             existing = self._find_existing(
                 data_dir, cand, selected, module_records)
@@ -4448,9 +4936,8 @@ class UbuntuAdapter(DistroAdapter):
             if getattr(args, "force", False) and getattr(args, "id", None):
                 try:
                     ref = resolve_kernel(data_dir, args.id)
-                    if ref.identity == Identity(
-                            cand["distro"], cand["release"],
-                            cand["stream"], cand["arch"]) and \
+                    if normalize_identity(ref.identity) == \
+                            candidate_identity and \
                             (args.id == ref.id or
                              args.id in ref.legacy_ids or
                              args.id == ref.canonical_id):
@@ -4558,10 +5045,7 @@ class UbuntuAdapter(DistroAdapter):
                 atomic_install_dir(staging, target_dir, data_dir)
                 installed = True
                 cleanup_previous_identity_extractions(
-                    data_dir,
-                    Identity(cand["distro"], cand["release"],
-                             cand["stream"], cand["arch"]),
-                    target_id)
+                    data_dir, candidate_identity, target_id)
                 fixed = fixed_info["count"]
                 print(f"fetched {target_id} ({cand['version']})")
                 print(f"  vmlinuz:   "
@@ -5959,14 +6443,14 @@ def build_fedora_manifest(cand, target_id, final_dir, staging, records,
         "repo_arch": cand.get("repo_arch") or cand.get("arch"),
         "identity": [
             distro, cand.get("release"), cand.get("stream"),
-            cand.get("arch"),
+            cand.get("flavor") or "generic", cand.get("arch"),
         ],
         "suite": cand.get("suite"),
         "suffix": cand.get("suffix"),
         "version": cand.get("version"),
         "meta_version": cand.get("meta_version"),
         "kernel_release": disc.get("kernel_release"),
-        "flavor": cand.get("flavor") or "default",
+        "flavor": cand.get("flavor") or "generic",
         "headers_version": cand.get("headers_evr"),
         "devel_version": cand.get("devel_evr"),
         "devel_matched_version": cand.get("devel_matched_evr"),
@@ -6164,10 +6648,297 @@ def load_fedora_releases(data_dir, refresh=False):
     return releases
 
 
+FEDORA_FLAVOR_FAMILIES = {
+    "generic": {
+        "core": FEDORA_PKG_CORE,
+        "devel": FEDORA_PKG_DEVEL,
+        "devel_matched": FEDORA_PKG_DEVEL_MATCHED,
+        "headers": FEDORA_PKG_HEADERS,
+        "modules_core": FEDORA_PKG_MODULES_CORE,
+        "modules": FEDORA_PKG_MODULES,
+        "modules_extra": FEDORA_PKG_MODULES_EXTRA,
+        "headers_fallback_newest": True,
+    },
+    "debug": {
+        "core": "kernel-debug-core",
+        "devel": "kernel-debug-devel",
+        "devel_matched": "kernel-debug-devel-matched",
+        "headers": FEDORA_PKG_HEADERS,
+        "modules_core": "kernel-debug-modules-core",
+        "modules": "kernel-debug-modules",
+        "modules_extra": "kernel-debug-modules-extra",
+        "headers_fallback_newest": True,
+    },
+    "rt": {
+        "core": "kernel-rt-core",
+        "devel": "kernel-rt-devel",
+        "devel_matched": "kernel-rt-devel-matched",
+        "headers": FEDORA_PKG_HEADERS,
+        "modules_core": "kernel-rt-modules-core",
+        "modules": "kernel-rt-modules",
+        "modules_extra": "kernel-rt-modules-extra",
+        "headers_fallback_newest": True,
+    },
+    "uki-virt": {
+        "core": "kernel-uki-virt",
+        "unsupported": (
+            "unified kernel image packages (kernel-uki-virt) do not "
+            "provide a direct vmlinuz boot path; use core/debug/rt"),
+    },
+}
+FEDORA_FLAVORS = ("generic", "debug", "rt", "uki-virt")
+FEDORA_FLAVOR_NOTES = {
+    "rt": "not published in current Fedora release metadata "
+          "(no kernel-rt-core package)",
+    "uki-virt": "unified kernel image packages are not bootable via the "
+               "harness direct vmlinuz path",
+}
+
+
+def _rpm_kernel_release_hint(pkg, repo_arch):
+    for prov in pkg.get("Provides") or []:
+        name = prov.get("name") or ""
+        if name == "kernel-uname-r" or name.endswith("-uname-r"):
+            ver = prov.get("ver") or pkg.get("Ver")
+            rel = prov.get("rel") or pkg.get("Rel")
+            if ver and rel:
+                return f"{ver}-{rel}"
+    ver = pkg.get("Ver")
+    rel = pkg.get("Rel")
+    if ver and rel:
+        return f"{ver}-{rel}.{repo_arch}"
+    return pkg.get("Version") or ""
+
+
+def rpm_family_candidates(adapter, suite, packages, arch, meta, flavors,
+                          families, label, headers_strict_default=False):
+    arch = canonical_arch(arch)
+    release, stream = adapter.split_suite(suite)
+    adapter.validate_stream(stream)
+    repo_arch = adapter.repo_arch(arch)
+    meta = meta or {}
+    pv = meta.get("package_versions")
+    if not isinstance(pv, dict) or not pv:
+        pv = {name: [pkg] for name, pkg in packages.items()}
+
+    def versions(name):
+        recs = pv.get(name)
+        if isinstance(recs, list) and recs:
+            return [r for r in recs if isinstance(r, dict)]
+        pkg = packages.get(name)
+        return [pkg] if isinstance(pkg, dict) else []
+
+    requested = adapter.canonical_flavors(flavors)
+    flavor_names = requested or [f for f in families if f in adapter.flavors]
+    candidates = []
+    failures = []
+    for flavor in flavor_names:
+        fam = families.get(flavor)
+        if fam is None:
+            continue
+        if fam.get("unsupported"):
+            has_pkg = any(
+                n in packages for n in (
+                    "kernel-uki-virt", "kernel-debug-uki-virt"))
+            if has_pkg or requested:
+                msg = adapter.flavor_unavailable_message(
+                    flavor, release, stream, arch,
+                    reason=fam["unsupported"] if has_pkg else None)
+                if requested:
+                    fail(msg)
+                failures.append((flavor, msg))
+            continue
+        core_name = fam["core"]
+        cores = [p for p in versions(core_name)
+                 if _pkg_arch(p) == repo_arch]
+        if not cores:
+            failures.append((
+                flavor,
+                adapter.flavor_unavailable_message(
+                    flavor, release, stream, arch,
+                    reason=f"missing {core_name} package for "
+                           f"{repo_arch}")))
+            continue
+        try:
+            cores.sort(key=functools.cmp_to_key(
+                lambda a, b: -rpm_evr_compare(_pkg_evr(a), _pkg_evr(b))))
+        except ValueError as e:
+            fail(f"cannot compare {label} {core_name} EVRs: {e}")
+        devel_all = versions(fam.get("devel", ""))
+        dm_all = versions(fam.get("devel_matched") or "")
+        headers_all = versions(fam.get("headers", ""))
+        mod_core_all = versions(fam.get("modules_core") or "")
+        mod_all = versions(fam.get("modules") or "")
+        mod_extra_all = versions(fam.get("modules_extra") or "")
+        flavor_cands = []
+        for idx, core in enumerate(cores):
+            is_newest = idx == 0
+            core_evr = _pkg_evr(core)
+            core_ver = core.get("Ver")
+            core_rel = core.get("Rel")
+            if not core_ver or not core_rel:
+                if is_newest and requested:
+                    fail(f"{label} {core_name} {core_evr} lacks RPM "
+                         f"version/release metadata")
+                continue
+            kernel_release = _rpm_kernel_release_hint(core, repo_arch)
+            devel_name = fam.get("devel")
+            devel = (rpm_pick_exact(devel_all, core_evr,
+                                    (repo_arch, "noarch"))
+                     if devel_name else None)
+            if devel is None and devel_name:
+                if not is_newest:
+                    continue
+                allowed_devel = [d for d in devel_all
+                                 if _pkg_arch(d) in (repo_arch, "noarch")]
+                reason = (f"missing {devel_name} matching {core_name} EVR "
+                          f"{core_evr} for {release} {arch}"
+                          + (f" (found {_pkg_evr(allowed_devel[0])})"
+                             if allowed_devel else ""))
+                if requested:
+                    fail(f"missing {label} {reason}")
+                failures.append((flavor, adapter.flavor_unavailable_message(
+                    flavor, release, stream, arch, reason=reason)))
+                break
+            dm_name = fam.get("devel_matched")
+            devel_matched = (rpm_pick_exact(dm_all, core_evr,
+                                            (repo_arch, "noarch"))
+                             if dm_name else None)
+            headers = None
+            if headers_all:
+                headers = rpm_pick_exact(headers_all, core_evr,
+                                         (repo_arch, "noarch"))
+                strict_headers = (headers_strict_default and
+                                  flavor == DEFAULT_FLAVOR)
+                if headers is None and (not strict_headers or
+                                        fam.get("headers_fallback_newest")):
+                    headers = rpm_pick_newest(headers_all,
+                                              (repo_arch, "noarch"))
+            if headers is None:
+                if is_newest and (requested or flavor == DEFAULT_FLAVOR):
+                    fail(f"missing {label} {fam.get('headers')} for "
+                         f"{release} {arch} ({repo_arch})")
+                continue
+            mod_core = (rpm_pick_exact(mod_core_all, core_evr,
+                                       (repo_arch, "noarch"))
+                        if fam.get("modules_core") else None)
+            mod = (rpm_pick_exact(mod_all, core_evr,
+                                  (repo_arch, "noarch"))
+                   if fam.get("modules") else None)
+            mod_extra = (rpm_pick_exact(mod_extra_all, core_evr,
+                                        (repo_arch, "noarch"))
+                         if fam.get("modules_extra") else None)
+            cid = canonical_kernel_id(
+                adapter.name, release, stream, flavor, arch,
+                kernel_release)
+            legacy_ids = []
+            if flavor == DEFAULT_FLAVOR:
+                legacy_ids.append(legacy_canonical_kernel_id(
+                    adapter.name, release, stream, arch, kernel_release))
+            legacy_ids = sorted(x for x in set(legacy_ids) if x)
+            view = {core_name: core}
+            if devel_name and devel is not None:
+                view[devel_name] = devel
+            if devel_matched is not None:
+                view[fam["devel_matched"]] = devel_matched
+            view[fam["headers"]] = headers
+            if mod_core is not None:
+                view[fam["modules_core"]] = mod_core
+            if mod is not None:
+                view[fam["modules"]] = mod
+            if mod_extra is not None:
+                view[fam["modules_extra"]] = mod_extra
+            image_size = int_size(core.get("Size"))
+            devel_size = int_size(devel.get("Size")) if devel else 0
+            headers_size = int_size(headers.get("Size"))
+            dm_size = int_size(devel_matched.get("Size"))                 if devel_matched else 0
+            cand = {
+                "id": cid,
+                "canonical_id": cid,
+                "legacy_id": legacy_ids[0] if legacy_ids else None,
+                "legacy_ids": legacy_ids,
+                "distro": adapter.name,
+                "release": release,
+                "stream": stream,
+                "flavor": flavor,
+                "arch": arch,
+                "distro_arch": repo_arch,
+                "repo_arch": repo_arch,
+                "suite": suite,
+                "suffix": kernel_release,
+                "kernel_release_hint": kernel_release,
+                "kernel_release": kernel_release,
+                "version": core.get("Version") or core_evr,
+                "meta_version": core.get("Version") or core_evr,
+                "core_evr": core_evr,
+                "core_evr_tuple": [int(core.get("Epoch") or 0),
+                                   core_ver, core_rel],
+                "devel_evr": ((devel.get("Version") or _pkg_evr(devel))
+                              if devel else None),
+                "devel_matched_evr": (
+                    (devel_matched.get("Version")
+                     if devel_matched else None)),
+                "headers_evr": (headers.get("Version") or
+                                _pkg_evr(headers)),
+                "image_pkg": core_name,
+                "devel_pkg": devel_name if devel is not None else None,
+                "devel_matched_pkg": (dm_name if devel_matched else None),
+                "headers_pkg": fam["headers"],
+                "modules_core_pkg": (fam.get("modules_core")
+                                     if mod_core else None),
+                "modules_pkg": (fam.get("modules") if mod else None),
+                "modules_extra_pkg": (fam.get("modules_extra")
+                                      if mod_extra else None),
+                "modules_core_evr": ((mod_core.get("Version") or
+                                       _pkg_evr(mod_core))
+                                      if mod_core else None),
+                "modules_evr": ((mod.get("Version") or _pkg_evr(mod))
+                                if mod else None),
+                "modules_extra_evr": ((mod_extra.get("Version") or
+                                       _pkg_evr(mod_extra))
+                                      if mod_extra else None),
+                "image_size": image_size,
+                "core_size": image_size,
+                "devel_size": devel_size,
+                "headers_size": devel_size + headers_size + dm_size,
+                "headers_pkg_size": headers_size,
+                "devel_matched_size": dm_size,
+                "modules_core_size": (int_size(mod_core.get("Size"))
+                                      if mod_core else 0),
+                "modules_size": int_size(mod.get("Size")) if mod else 0,
+                "modules_extra_size": (int_size(mod_extra.get("Size"))
+                                       if mod_extra else 0),
+                "headers_independent_evr": (
+                    (headers.get("Version") or _pkg_evr(headers)) !=
+                    (core.get("Version") or core_evr)),
+                "_package_map": view,
+            }
+            flavor_cands.append(cand)
+        if not flavor_cands:
+            msg = adapter.flavor_unavailable_message(
+                flavor, release, stream, arch,
+                reason=f"no complete {core_name} family candidate")
+            if requested:
+                fail(msg)
+            failures.append((flavor, msg))
+            continue
+        candidates.extend(flavor_cands)
+    if requested and failures:
+        fail(failures[0][1])
+    if not candidates:
+        if failures:
+            fail(failures[0][1])
+        fail(f"no supported {label} kernels found for {release} {arch} "
+             f"({repo_arch})")
+    return candidates
+
+
 class FedoraAdapter(DistroAdapter):
     name = "fedora"
     arches = CANONICAL_ARCHES
     streams = FEDORA_STREAMS
+    flavors = FEDORA_FLAVORS
+    flavor_notes = FEDORA_FLAVOR_NOTES
 
     def repo_arch(self, arch):
         return FEDORA_REPO_ARCHES[canonical_arch(arch)]
@@ -6312,14 +7083,13 @@ class FedoraAdapter(DistroAdapter):
             self.validate_stream(stream_args[0])
         query_id = getattr(args, "id", None)
         if query_id:
-            m = re.match(
-                r"^fedora-(\d+)-(default)-(amd64|arm64)-(.+)$",
-                str(query_id))
-            if not m:
+            parsed_id = parse_canonical_kernel_id("fedora", query_id)
+            if parsed_id is None:
                 fail(f"invalid Fedora kernel id '{query_id}'; expected "
-                     f"fedora-<release>-default-<arch>-<kernel-release>")
-            id_release, id_stream, id_arch = m.group(1), m.group(2), \
-                m.group(3)
+                     f"fedora-<release>-default-<flavor>-<arch>-"
+                     f"<kernel-release> (legacy IDs omit flavor)")
+            id_release, id_stream, _id_flavor, id_arch, _id_token = \
+                parsed_id
             arch_args = parse_arch_args(getattr(args, "arch", None))
             if arch_args and arch_args[0] != id_arch:
                 fail(f"kernel id '{query_id}' is for arch {id_arch}, "
@@ -6506,169 +7276,11 @@ class FedoraAdapter(DistroAdapter):
                 "schema": 1, **meta, "packages": packages})
             return packages, meta
 
-    def candidates_for_suite(self, suite, packages, arch="amd64", meta=None):
-        arch = canonical_arch(arch)
-        release, stream = self.split_suite(suite)
-        self.validate_stream(stream)
-        repo_arch = self.repo_arch(arch)
-        meta = meta or {}
-        pv = meta.get("package_versions")
-        if not isinstance(pv, dict) or not pv:
-            pv = {name: [pkg] for name, pkg in packages.items()}
-
-        def versions(name):
-            recs = pv.get(name)
-            if isinstance(recs, list) and recs:
-                return [r for r in recs if isinstance(r, dict)]
-            pkg = packages.get(name)
-            return [pkg] if isinstance(pkg, dict) else []
-
-        cores = [p for p in versions(FEDORA_PKG_CORE)
-                 if _pkg_arch(p) == repo_arch]
-        if not cores:
-            fail(f"Fedora release {release} has no {FEDORA_PKG_CORE} "
-                 f"package for {arch} ({repo_arch}) in GA+updates")
-        try:
-            cores.sort(key=functools.cmp_to_key(
-                lambda a, b: -rpm_evr_compare(_pkg_evr(a), _pkg_evr(b))))
-        except ValueError as e:
-            fail(f"cannot compare Fedora {FEDORA_PKG_CORE} EVRs: {e}")
-        devel_all = versions(FEDORA_PKG_DEVEL)
-        dm_all = versions(FEDORA_PKG_DEVEL_MATCHED)
-        headers_all = versions(FEDORA_PKG_HEADERS)
-        mod_core_all = versions(FEDORA_PKG_MODULES_CORE)
-        mod_all = versions(FEDORA_PKG_MODULES)
-        mod_extra_all = versions(FEDORA_PKG_MODULES_EXTRA)
-        candidates = []
-        for idx, core in enumerate(cores):
-            is_newest = idx == 0
-            core_evr = _pkg_evr(core)
-            core_ver = core.get("Ver")
-            core_rel = core.get("Rel")
-            if not core_ver or not core_rel:
-                if is_newest:
-                    fail(f"Fedora {FEDORA_PKG_CORE} {core_evr} lacks RPM "
-                         f"version/release metadata")
-                continue
-            kernel_release = f"{core_ver}-{core_rel}.{repo_arch}"
-            devel = rpm_pick_exact(devel_all, core_evr,
-                                   (repo_arch, "noarch"))
-            if devel is None:
-                if is_newest:
-                    allowed_devel = [d for d in devel_all
-                                     if _pkg_arch(d) in (repo_arch,
-                                                         "noarch")]
-                    if allowed_devel:
-                        found = allowed_devel[0]
-                        fail(f"missing Fedora {FEDORA_PKG_DEVEL} matching "
-                             f"kernel-core EVR {core_evr} for {release} "
-                             f"{arch} (found {_pkg_evr(found)})")
-                    fail(f"missing Fedora {FEDORA_PKG_DEVEL} for {release} "
-                         f"{arch} (kernel-core {core_evr})")
-                continue
-            devel_matched = rpm_pick_exact(dm_all, core_evr,
-                                          (repo_arch, "noarch"))
-            headers = rpm_pick_exact(headers_all, core_evr, (repo_arch,))
-            if headers is None:
-                headers = rpm_pick_newest(headers_all, (repo_arch,))
-            if headers is None:
-                if is_newest:
-                    fail(f"missing Fedora {FEDORA_PKG_HEADERS} for "
-                         f"{release} {arch} ({repo_arch})")
-                continue
-            mod_core = rpm_pick_exact(mod_core_all, core_evr,
-                                      (repo_arch, "noarch"))
-            mod = rpm_pick_exact(mod_all, core_evr,
-                                 (repo_arch, "noarch"))
-            mod_extra = rpm_pick_exact(mod_extra_all, core_evr,
-                                       (repo_arch, "noarch"))
-            cid = canonical_kernel_id(
-                "fedora", release, stream, arch, kernel_release)
-            core_size = int_size(core.get("Size"))
-            devel_size = int_size(devel.get("Size"))
-            headers_size = int_size(headers.get("Size"))
-            dm_size = int_size(devel_matched.get("Size")) \
-                if devel_matched else 0
-            view = {
-                FEDORA_PKG_CORE: core,
-                FEDORA_PKG_DEVEL: devel,
-                FEDORA_PKG_HEADERS: headers,
-            }
-            if devel_matched is not None:
-                view[FEDORA_PKG_DEVEL_MATCHED] = devel_matched
-            if mod_core is not None:
-                view[FEDORA_PKG_MODULES_CORE] = mod_core
-            if mod is not None:
-                view[FEDORA_PKG_MODULES] = mod
-            if mod_extra is not None:
-                view[FEDORA_PKG_MODULES_EXTRA] = mod_extra
-            cand = {
-                "id": cid,
-                "canonical_id": cid,
-                "legacy_id": None,
-                "legacy_ids": [],
-                "distro": "fedora",
-                "release": release,
-                "stream": stream,
-                "arch": arch,
-                "distro_arch": repo_arch,
-                "repo_arch": repo_arch,
-                "suite": suite,
-                "suffix": kernel_release,
-                "flavor": "default",
-                "kernel_release_hint": kernel_release,
-                "kernel_release": kernel_release,
-                "version": core.get("Version") or core_evr,
-                "meta_version": core.get("Version") or core_evr,
-                "core_evr": core_evr,
-                "core_evr_tuple": [int(core.get("Epoch") or 0),
-                                   core_ver, core_rel],
-                "devel_evr": devel.get("Version") or _pkg_evr(devel),
-                "devel_matched_evr": (
-                    devel_matched.get("Version")
-                    if devel_matched else None),
-                "headers_evr": (headers.get("Version") or
-                                _pkg_evr(headers)),
-                "image_pkg": FEDORA_PKG_CORE,
-                "devel_pkg": FEDORA_PKG_DEVEL,
-                "devel_matched_pkg": (FEDORA_PKG_DEVEL_MATCHED
-                                      if devel_matched else None),
-                "headers_pkg": FEDORA_PKG_HEADERS,
-                "modules_core_pkg": (FEDORA_PKG_MODULES_CORE
-                                     if mod_core else None),
-                "modules_pkg": FEDORA_PKG_MODULES if mod else None,
-                "modules_extra_pkg": (FEDORA_PKG_MODULES_EXTRA
-                                      if mod_extra else None),
-                "modules_core_evr": ((mod_core.get("Version") or
-                                       _pkg_evr(mod_core))
-                                      if mod_core else None),
-                "modules_evr": ((mod.get("Version") or _pkg_evr(mod))
-                                if mod else None),
-                "modules_extra_evr": ((mod_extra.get("Version") or
-                                       _pkg_evr(mod_extra))
-                                      if mod_extra else None),
-                "image_size": core_size,
-                "core_size": core_size,
-                "devel_size": devel_size,
-                "headers_size": devel_size + headers_size + dm_size,
-                "headers_pkg_size": headers_size,
-                "devel_matched_size": dm_size,
-                "modules_core_size": (int_size(mod_core.get("Size"))
-                                      if mod_core else 0),
-                "modules_size": int_size(mod.get("Size")) if mod else 0,
-                "modules_extra_size": (int_size(mod_extra.get("Size"))
-                                       if mod_extra else 0),
-                "headers_independent_evr": (
-                    (headers.get("Version") or _pkg_evr(headers)) !=
-                    (core.get("Version") or core_evr)),
-                "_package_map": view,
-            }
-            candidates.append(cand)
-        if not candidates:
-            fail(f"missing Fedora {FEDORA_PKG_CORE} packages for {release} "
-                 f"{arch} ({repo_arch})")
-        return candidates
-
+    def candidates_for_suite(self, suite, packages, arch="amd64", meta=None,
+                             flavors=None):
+        return rpm_family_candidates(
+            self, suite, packages, arch, meta, flavors,
+            FEDORA_FLAVOR_FAMILIES, "Fedora")
     @staticmethod
     def _pkg_base(pkg, cand):
         base = pkg.get("_repo_base")
@@ -6773,9 +7385,9 @@ class FedoraAdapter(DistroAdapter):
 
     def _manifest_matches(self, km, cand, selected, module_records):
         want = Identity(cand["distro"], cand["release"], cand["stream"],
+                        cand.get("flavor") or DEFAULT_FLAVOR,
                         cand["arch"])
-        have = Identity(km.get("distro"), km.get("release"),
-                        km.get("stream"), km.get("arch"))
+        have = normalize_identity(km)
         if have != want:
             return False
         versions = {cand.get("version"), cand.get("meta_version")}
@@ -6814,7 +7426,7 @@ class FedoraAdapter(DistroAdapter):
         return find_matching_extraction(
             Path(data_dir),
             Identity(cand["distro"], cand["release"], cand["stream"],
-                     cand["arch"]),
+                     cand.get("flavor") or DEFAULT_FLAVOR, cand["arch"]),
             lambda km: self._manifest_matches(
                 km, cand, selected, module_records),
             preferred)
@@ -6823,8 +7435,14 @@ class FedoraAdapter(DistroAdapter):
         data_dir = Path(data_dir)
         selected, roles, module_info = self.resolve_packages(cand, packages)
         module_records = module_info["packages"]
-        lock_name = (f"fetch-{cand['distro']}-{cand['release']}-"
-                     f"{cand['stream']}-{cand['arch']}")
+        candidate_identity = Identity(
+            cand["distro"], cand["release"], cand["stream"],
+            cand.get("flavor") or DEFAULT_FLAVOR, cand["arch"])
+        lock_name = (f"fetch-{candidate_identity.distro}-"
+                     f"{candidate_identity.release}-"
+                     f"{candidate_identity.stream}-"
+                     f"{candidate_identity.flavor}-"
+                     f"{candidate_identity.arch}")
         with FileLock(data_dir, lock_name):
             existing = self._find_existing(
                 data_dir, cand, selected, module_records)
@@ -6836,9 +7454,8 @@ class FedoraAdapter(DistroAdapter):
             if getattr(args, "force", False) and getattr(args, "id", None):
                 try:
                     ref = resolve_kernel(data_dir, args.id)
-                    if ref.identity == Identity(
-                            cand["distro"], cand["release"],
-                            cand["stream"], cand["arch"]) and \
+                    if normalize_identity(ref.identity) == \
+                            candidate_identity and \
                             (args.id == ref.id or
                              args.id in ref.legacy_ids or
                              args.id == ref.canonical_id):
@@ -6965,10 +7582,7 @@ class FedoraAdapter(DistroAdapter):
                 atomic_install_dir(staging, target_dir, data_dir)
                 installed = True
                 cleanup_previous_identity_extractions(
-                    data_dir,
-                    Identity(cand["distro"], cand["release"],
-                             cand["stream"], cand["arch"]),
-                    target_id)
+                    data_dir, candidate_identity, target_id)
                 fixed = fixed_info["count"]
                 print(f"fetched {target_id} ({cand['version']})")
                 print(f"  vmlinuz:   "
@@ -7347,10 +7961,60 @@ def load_rhel_configured_releases(data_dir, config, refresh=False):
     return entries
 
 
+RHEL_FAMILY_FLAVOR_FAMILIES = {
+    "generic": {
+        "core": RHEL_PKG_CORE,
+        "devel": RHEL_PKG_DEVEL,
+        "devel_matched": RHEL_PKG_DEVEL_MATCHED,
+        "headers": RHEL_PKG_HEADERS,
+        "modules_core": RHEL_PKG_MODULES_CORE,
+        "modules": RHEL_PKG_MODULES,
+        "modules_extra": RHEL_PKG_MODULES_EXTRA,
+        "headers_fallback_newest": False,
+    },
+    "debug": {
+        "core": "kernel-debug-core",
+        "devel": "kernel-debug-devel",
+        "devel_matched": "kernel-debug-devel-matched",
+        "headers": RHEL_PKG_HEADERS,
+        "modules_core": "kernel-debug-modules-core",
+        "modules": "kernel-debug-modules",
+        "modules_extra": "kernel-debug-modules-extra",
+        "headers_fallback_newest": True,
+    },
+    "rt": {
+        "core": "kernel-rt-core",
+        "devel": "kernel-rt-devel",
+        "devel_matched": None,
+        "headers": RHEL_PKG_HEADERS,
+        "modules_core": "kernel-rt-modules-core",
+        "modules": "kernel-rt-modules",
+        "modules_extra": "kernel-rt-modules-extra",
+        "headers_fallback_newest": True,
+    },
+    "uki-virt": {
+        "core": "kernel-uki-virt",
+        "unsupported": (
+            "unified kernel image packages (kernel-uki-virt) do not "
+            "provide a direct vmlinuz boot path; use generic/debug/rt"),
+    },
+}
+RHEL_FAMILY_FLAVORS = ("generic", "debug", "rt", "uki-virt")
+RHEL_FAMILY_FLAVOR_NOTES = {
+    "rt": "published only in a separate RT repository; AlmaLinux/RockyLinux "
+          "RT repos are fetched automatically when present, configured RHEL "
+          "repos must include the RT repository URL",
+    "uki-virt": "unified kernel image packages are not bootable via the "
+               "harness direct vmlinuz path",
+}
+
+
 class RhelFamilyAdapter(DistroAdapter):
     name = None
     arches = CANONICAL_ARCHES
     streams = RHEL_FAMILY_STREAMS
+    flavors = RHEL_FAMILY_FLAVORS
+    flavor_notes = RHEL_FAMILY_FLAVOR_NOTES
     label = None
     repo_root = None
 
@@ -7388,12 +8052,18 @@ class RhelFamilyAdapter(DistroAdapter):
         if self.name == "rhel":
             return _rhel_repos_for_major(config, major, arch)
         repo_arch = self.repo_arch(arch)
-        return [
+        entries = [
             (kind,
              rhel_family_repo_base(self.name, major, kind, repo_arch),
              True)
             for kind in ("BaseOS", "AppStream")
         ]
+        entries.append((
+            "RT",
+            rhel_family_repo_base(self.name, major, "RT", repo_arch),
+            False,
+        ))
+        return entries
 
     def repository_root(self, config=None):
         if self.repo_root:
@@ -7526,15 +8196,13 @@ class RhelFamilyAdapter(DistroAdapter):
         config = self._config(require=True)
         query_id = getattr(args, "id", None)
         if query_id:
-            m = re.match(
-                rf"^{re.escape(self.name)}-(\d+)-(default)-"
-                rf"(amd64|arm64)-(.+)$", str(query_id))
-            if not m:
+            parsed_id = parse_canonical_kernel_id(self.name, query_id)
+            if parsed_id is None:
                 fail(f"invalid {self.label} kernel id '{query_id}'; "
-                     f"expected {self.name}-<major>-default-<arch>-"
-                     f"<kernel-release>")
-            id_release, id_stream, id_arch = (
-                m.group(1), m.group(2), m.group(3))
+                     f"expected {self.name}-<major>-default-<flavor>-"
+                     f"<arch>-<kernel-release> (legacy IDs omit flavor)")
+            id_release, id_stream, _id_flavor, id_arch, _id_token = \
+                parsed_id
             arch_args = parse_arch_args(getattr(args, "arch", None))
             if arch_args and arch_args[0] != id_arch:
                 fail(f"kernel id '{query_id}' is for arch {id_arch}, "
@@ -7744,181 +8412,12 @@ class RhelFamilyAdapter(DistroAdapter):
                 "schema": 1, **meta, "packages": packages})
             return packages, meta
 
-    def candidates_for_suite(self, suite, packages, arch="amd64", meta=None):
-        arch = canonical_arch(arch)
-        release, stream = self.split_suite(suite)
-        self.validate_stream(stream)
-        repo_arch = self.repo_arch(arch)
-        variant = rhel_family_variant(release)
-        meta = meta or {}
-        pv = meta.get("package_versions")
-        if not isinstance(pv, dict) or not pv:
-            pv = {name: [pkg] for name, pkg in packages.items()}
-
-        def versions(name):
-            recs = pv.get(name)
-            if isinstance(recs, list) and recs:
-                return [r for r in recs if isinstance(r, dict)]
-            pkg = packages.get(name)
-            return [pkg] if isinstance(pkg, dict) else []
-
-        cores = [p for p in versions(RHEL_PKG_CORE)
-                 if _pkg_arch(p) == repo_arch]
-        if not cores:
-            fail(f"{self.label} release {release} has no "
-                 f"{RHEL_PKG_CORE} package for {arch} ({repo_arch}) "
-                 f"in BaseOS+AppStream")
-        try:
-            cores.sort(key=functools.cmp_to_key(
-                lambda a, b: -rpm_evr_compare(_pkg_evr(a), _pkg_evr(b))))
-        except ValueError as e:
-            fail(f"cannot compare {self.label} {RHEL_PKG_CORE} EVRs: {e}")
-        devel_all = versions(RHEL_PKG_DEVEL)
-        dm_all = versions(RHEL_PKG_DEVEL_MATCHED)
-        headers_all = versions(RHEL_PKG_HEADERS)
-        mod_core_all = versions(RHEL_PKG_MODULES_CORE)
-        mod_all = versions(RHEL_PKG_MODULES)
-        mod_extra_all = versions(RHEL_PKG_MODULES_EXTRA)
-        candidates = []
-        for idx, core in enumerate(cores):
-            is_newest = idx == 0
-            core_evr = _pkg_evr(core)
-            core_ver = core.get("Ver")
-            core_rel = core.get("Rel")
-            if not core_ver or not core_rel:
-                if is_newest:
-                    fail(f"{self.label} {RHEL_PKG_CORE} {core_evr} lacks "
-                         f"RPM version/release metadata")
-                continue
-            kernel_release = f"{core_ver}-{core_rel}.{repo_arch}"
-            devel = rpm_pick_exact(devel_all, core_evr,
-                                   (repo_arch, "noarch"))
-            if devel is None:
-                if is_newest:
-                    allowed_devel = [d for d in devel_all
-                                     if _pkg_arch(d) in (repo_arch,
-                                                         "noarch")]
-                    if allowed_devel:
-                        found = allowed_devel[0]
-                        fail(f"missing {self.label} {RHEL_PKG_DEVEL} "
-                             f"matching kernel-core EVR {core_evr} for "
-                             f"{release} {arch} (found "
-                             f"{_pkg_evr(found)})")
-                    fail(f"missing {self.label} {RHEL_PKG_DEVEL} for "
-                         f"{release} {arch} (kernel-core {core_evr})")
-                continue
-            devel_matched = rpm_pick_exact(dm_all, core_evr,
-                                          (repo_arch, "noarch"))
-            headers = rpm_pick_exact(headers_all, core_evr,
-                                     (repo_arch, "noarch"))
-            if headers is None:
-                if is_newest:
-                    allowed_headers = [
-                        h for h in headers_all
-                        if _pkg_arch(h) in (repo_arch, "noarch")]
-                    if allowed_headers:
-                        found = allowed_headers[0]
-                        fail(f"missing {self.label} {RHEL_PKG_HEADERS} "
-                             f"matching kernel-core EVR {core_evr} for "
-                             f"{release} {arch} (found "
-                             f"{_pkg_evr(found)})")
-                    fail(f"missing {self.label} {RHEL_PKG_HEADERS} for "
-                         f"{release} {arch} ({repo_arch})")
-                continue
-            mod_core = (rpm_pick_exact(mod_core_all, core_evr,
-                                       (repo_arch, "noarch"))
-                        if variant["has_modules_core"] else None)
-            mod = rpm_pick_exact(mod_all, core_evr,
-                                 (repo_arch, "noarch"))
-            mod_extra = rpm_pick_exact(mod_extra_all, core_evr,
-                                       (repo_arch, "noarch"))
-            cid = canonical_kernel_id(
-                self.name, release, stream, arch, kernel_release)
-            core_size = int_size(core.get("Size"))
-            devel_size = int_size(devel.get("Size"))
-            headers_size = int_size(headers.get("Size"))
-            dm_size = (int_size(devel_matched.get("Size"))
-                       if devel_matched else 0)
-            view = {
-                RHEL_PKG_CORE: core,
-                RHEL_PKG_DEVEL: devel,
-                RHEL_PKG_HEADERS: headers,
-            }
-            if devel_matched is not None:
-                view[RHEL_PKG_DEVEL_MATCHED] = devel_matched
-            if mod_core is not None:
-                view[RHEL_PKG_MODULES_CORE] = mod_core
-            if mod is not None:
-                view[RHEL_PKG_MODULES] = mod
-            if mod_extra is not None:
-                view[RHEL_PKG_MODULES_EXTRA] = mod_extra
-            cand = {
-                "id": cid,
-                "canonical_id": cid,
-                "legacy_id": None,
-                "legacy_ids": [],
-                "distro": self.name,
-                "release": release,
-                "stream": stream,
-                "arch": arch,
-                "distro_arch": repo_arch,
-                "repo_arch": repo_arch,
-                "suite": suite,
-                "suffix": kernel_release,
-                "flavor": "default",
-                "package_variant": variant["name"],
-                "modules_in_core": variant["modules_in_core"],
-                "has_modules_core": variant["has_modules_core"],
-                "kernel_release_hint": kernel_release,
-                "kernel_release": kernel_release,
-                "version": core.get("Version") or core_evr,
-                "meta_version": core.get("Version") or core_evr,
-                "core_evr": core_evr,
-                "core_evr_tuple": [int(core.get("Epoch") or 0),
-                                   core_ver, core_rel],
-                "devel_evr": devel.get("Version") or _pkg_evr(devel),
-                "devel_matched_evr": (
-                    devel_matched.get("Version")
-                    if devel_matched else None),
-                "headers_evr": (headers.get("Version") or
-                                _pkg_evr(headers)),
-                "image_pkg": RHEL_PKG_CORE,
-                "devel_pkg": RHEL_PKG_DEVEL,
-                "devel_matched_pkg": (RHEL_PKG_DEVEL_MATCHED
-                                      if devel_matched else None),
-                "headers_pkg": RHEL_PKG_HEADERS,
-                "modules_core_pkg": (RHEL_PKG_MODULES_CORE
-                                     if mod_core else None),
-                "modules_pkg": RHEL_PKG_MODULES if mod else None,
-                "modules_extra_pkg": (RHEL_PKG_MODULES_EXTRA
-                                      if mod_extra else None),
-                "modules_core_evr": ((mod_core.get("Version") or
-                                       _pkg_evr(mod_core))
-                                      if mod_core else None),
-                "modules_evr": ((mod.get("Version") or _pkg_evr(mod))
-                                if mod else None),
-                "modules_extra_evr": ((mod_extra.get("Version") or
-                                       _pkg_evr(mod_extra))
-                                      if mod_extra else None),
-                "image_size": core_size,
-                "core_size": core_size,
-                "devel_size": devel_size,
-                "headers_size": devel_size + headers_size + dm_size,
-                "headers_pkg_size": headers_size,
-                "devel_matched_size": dm_size,
-                "modules_core_size": (int_size(mod_core.get("Size"))
-                                      if mod_core else 0),
-                "modules_size": int_size(mod.get("Size")) if mod else 0,
-                "modules_extra_size": (int_size(mod_extra.get("Size"))
-                                       if mod_extra else 0),
-                "_package_map": view,
-            }
-            candidates.append(cand)
-        if not candidates:
-            fail(f"missing {self.label} {RHEL_PKG_CORE} packages for "
-                 f"{release} {arch} ({repo_arch})")
-        return candidates
-
+    def candidates_for_suite(self, suite, packages, arch="amd64", meta=None,
+                             flavors=None):
+        return rpm_family_candidates(
+            self, suite, packages, arch, meta, flavors,
+            RHEL_FAMILY_FLAVOR_FAMILIES, self.label,
+            headers_strict_default=True)
     def _pkg_base(self, pkg, cand):
         base = pkg.get("_repo_base")
         if base:
@@ -7963,7 +8462,8 @@ class RhelFamilyAdapter(DistroAdapter):
         headers_pkg = packages.get(headers_name)
         if headers_pkg is None:
             fail(f"missing {self.label} {headers_name} for {cand['id']}")
-        if rpm_evr_compare(_pkg_evr(headers_pkg), core_evr) != 0:
+        if (cand.get("flavor") or DEFAULT_FLAVOR) == DEFAULT_FLAVOR and \
+                rpm_evr_compare(_pkg_evr(headers_pkg), core_evr) != 0:
             fail(f"{self.label} {headers_name} EVR "
                  f"{_pkg_evr(headers_pkg)} does not match kernel-core "
                  f"EVR {core_evr} for {cand['id']}")
@@ -8018,9 +8518,9 @@ class RhelFamilyAdapter(DistroAdapter):
             "missing": missing,
             "variant": variant["name"],
             "modules_in_core": variant["modules_in_core"],
-            "modules_in_core_package": (RHEL_PKG_CORE
-                                        if variant["modules_in_core"]
-                                        else None),
+            "modules_in_core_package": (cand.get("image_pkg")
+                                         if variant["modules_in_core"]
+                                         else None),
             "module_compression": variant["module_compression"],
             "module_suffix": variant["module_suffix"],
             "devel_matched": (selected.get(dm_name)
@@ -8038,9 +8538,9 @@ class RhelFamilyAdapter(DistroAdapter):
 
     def _manifest_matches(self, km, cand, selected, module_records):
         want = Identity(cand["distro"], cand["release"], cand["stream"],
+                        cand.get("flavor") or DEFAULT_FLAVOR,
                         cand["arch"])
-        have = Identity(km.get("distro"), km.get("release"),
-                        km.get("stream"), km.get("arch"))
+        have = normalize_identity(km)
         if have != want:
             return False
         versions = {cand.get("version"), cand.get("meta_version")}
@@ -8079,7 +8579,7 @@ class RhelFamilyAdapter(DistroAdapter):
         return find_matching_extraction(
             Path(data_dir),
             Identity(cand["distro"], cand["release"], cand["stream"],
-                     cand["arch"]),
+                     cand.get("flavor") or DEFAULT_FLAVOR, cand["arch"]),
             lambda km: self._manifest_matches(
                 km, cand, selected, module_records),
             preferred)
@@ -8090,8 +8590,14 @@ class RhelFamilyAdapter(DistroAdapter):
         module_records = module_info["packages"]
         config = self._config(require=False)
         auth = config.get("auth") if self.name == "rhel" else None
-        lock_name = (f"fetch-{cand['distro']}-{cand['release']}-"
-                     f"{cand['stream']}-{cand['arch']}")
+        candidate_identity = Identity(
+            cand["distro"], cand["release"], cand["stream"],
+            cand.get("flavor") or DEFAULT_FLAVOR, cand["arch"])
+        lock_name = (f"fetch-{candidate_identity.distro}-"
+                     f"{candidate_identity.release}-"
+                     f"{candidate_identity.stream}-"
+                     f"{candidate_identity.flavor}-"
+                     f"{candidate_identity.arch}")
         with FileLock(data_dir, lock_name):
             existing = self._find_existing(
                 data_dir, cand, selected, module_records)
@@ -8103,9 +8609,8 @@ class RhelFamilyAdapter(DistroAdapter):
             if getattr(args, "force", False) and getattr(args, "id", None):
                 try:
                     ref = resolve_kernel(data_dir, args.id)
-                    if ref.identity == Identity(
-                            cand["distro"], cand["release"],
-                            cand["stream"], cand["arch"]) and \
+                    if normalize_identity(ref.identity) == \
+                            candidate_identity and \
                             (args.id == ref.id or
                              args.id in ref.legacy_ids or
                              args.id == ref.canonical_id):
@@ -8266,10 +8771,7 @@ class RhelFamilyAdapter(DistroAdapter):
                 atomic_install_dir(staging, target_dir, data_dir)
                 installed = True
                 cleanup_previous_identity_extractions(
-                    data_dir,
-                    Identity(cand["distro"], cand["release"],
-                             cand["stream"], cand["arch"]),
-                    target_id)
+                    data_dir, candidate_identity, target_id)
                 fixed = fixed_info["count"]
                 print(f"fetched {target_id} ({cand['version']})")
                 print(f"  vmlinuz:   "
@@ -8340,6 +8842,31 @@ def all_candidates(suites, data_dir, refresh=False, arch="amd64"):
     return out, package_maps
 
 
+def parse_canonical_kernel_id(distro_name, query_id, arches=CANONICAL_ARCHES):
+    """Parse a flavor-aware (or legacy) canonical kernel ID."""
+    text = str(query_id or "")
+    prefix = f"{distro_name}-"
+    if not text.startswith(prefix):
+        return None
+    rest = text[len(prefix):]
+    for arch in sorted(arches, key=len, reverse=True):
+        marker = f"-{arch}-"
+        idx = rest.find(marker)
+        if idx <= 0:
+            continue
+        head = rest[:idx]
+        token = rest[idx + len(marker):]
+        if not token:
+            continue
+        parts = head.split("-")
+        if len(parts) < 2:
+            continue
+        release, stream = parts[0], parts[1]
+        flavor = "generic" if len(parts) == 2 else "-".join(parts[2:])
+        return release, stream, flavor, arch, token
+    return None
+
+
 def _infer_arch_from_id(adapter, query_id):
     if not query_id:
         return None
@@ -8375,6 +8902,27 @@ def _candidate_context(args, data_dir):
         arches = [inferred] if inferred else ["amd64"]
     else:
         arches = ["amd64"]
+    flavor_args = getattr(args, "flavor", None)
+    if isinstance(flavor_args, str):
+        flavor_args = [flavor_args]
+    flavor_args = [f for f in (flavor_args or []) if str(f).strip()]
+    if len(flavor_args) > 1:
+        fail("fetch accepts a single --flavor")
+    inferred_flavor = None
+    if query_id:
+        parsed = parse_canonical_kernel_id(
+            adapter.name, query_id, arches=adapter.arches)
+        if parsed is not None:
+            try:
+                inferred_flavor = adapter.canonical_flavor(parsed[2])
+            except HarnessError:
+                inferred_flavor = None
+    if flavor_args:
+        flavor = adapter.canonical_flavor(flavor_args[0])
+    elif inferred_flavor:
+        flavor = inferred_flavor
+    else:
+        flavor = adapter.default_flavor
     suites = adapter.fetch_suites(
         args, suite_args, release_args, stream_args)
     refresh = bool(getattr(args, "refresh", False))
@@ -8394,7 +8942,8 @@ def _candidate_context(args, data_dir):
                           file=sys.stderr)
                     continue
                 raise
-            cands = adapter.candidates_for_suite(suite, pkgs, arch, meta)
+            cands = adapter.candidates_for_suite(
+                suite, pkgs, arch, meta, flavors=[flavor])
             if query_id:
                 pinned = adapter.resolve_pinned_candidate(
                     suite, pkgs, arch, meta, query_id)
@@ -8457,7 +9006,6 @@ def _candidate_context(args, data_dir):
     key = (cand["suite"], cand["arch"])
     return cand, pkg_maps[key], meta_maps[key], adapter, suites, arches
 
-
 def find_candidate(args, data_dir):
     cand, packages, _meta, _adapter, _suites, _arches = \
         _candidate_context(args, data_dir)
@@ -8491,11 +9039,41 @@ def _prune_report(args, count, path, reason, detail=None):
     return count + 1
 
 
+def flavor_matches_value(distro, flavor, wanted):
+    if not wanted:
+        return True
+    have = normalize_flavor(flavor)
+    adapter = ADAPTERS.get(str(distro or "").lower())
+    for raw in wanted:
+        if normalize_flavor(raw) == have:
+            return True
+        if adapter is not None:
+            try:
+                if adapter.canonical_flavor(raw) == have:
+                    return True
+            except HarnessError:
+                pass
+    return False
+
+
+def validate_flavor_filters(flavors, context):
+    known = set()
+    for adapter in ADAPTERS.values():
+        known.update(adapter.flavors)
+        known.update(adapter.flavor_aliases)
+    for flavor in sorted(flavors):
+        if flavor not in known:
+            fail(f"unsupported flavor '{flavor}' for {context}; "
+                 f"supported: {', '.join(sorted(known))}")
+
+
 def _prune_filters(args):
-    distros = {str(d).strip().lower() for d in (getattr(args, "distro", None) or [])
+    raw_distros = getattr(args, "distro", None) or []
+    distros = {str(d).strip().lower() for d in raw_distros
                if str(d).strip()}
+    adapters = []
     for distro in sorted(distros):
-        get_adapter(distro)
+        adapters.append(get_adapter(distro))
     releases = {str(r).strip().lower()
                 for r in (getattr(args, "release", None) or [])
                 if str(r).strip()}
@@ -8503,11 +9081,30 @@ def _prune_filters(args):
                for st in (getattr(args, "stream", None) or [])
                if str(st).strip()}
     arches = set(parse_arch_args(getattr(args, "arch", None)))
-    return distros, releases, streams, arches
+    raw_flavors = getattr(args, "flavor", None) or []
+    flavors = set()
+    for value in raw_flavors:
+        raw = str(value).strip().lower()
+        if not raw:
+            continue
+        if not adapters:
+            known = set()
+            for adapter in ADAPTERS.values():
+                known.update(adapter.flavors)
+                known.update(adapter.flavor_aliases)
+            if raw not in known:
+                fail(f"unsupported flavor '{value}' for prune; "
+                     f"supported: {', '.join(sorted(known))}")
+            flavors.add(raw)
+        else:
+            for adapter in adapters:
+                adapter.canonical_flavor(raw)
+            flavors.add(raw)
+    return distros, releases, streams, arches, flavors
 
 
 def _prune_identity_matches(filters, identity, extra_releases=()):
-    distros, releases, streams, arches = filters
+    distros, releases, streams, arches, flavors = filters
     if distros and str(identity.distro).lower() not in distros:
         return False
     if releases:
@@ -8518,6 +9115,9 @@ def _prune_identity_matches(filters, identity, extra_releases=()):
     if streams and str(identity.stream).lower() not in streams:
         return False
     if arches and str(identity.arch).lower() not in arches:
+        return False
+    if flavors and not flavor_matches_value(
+            identity.distro, identity.flavor, flavors):
         return False
     return True
 
@@ -8692,7 +9292,7 @@ def _prune_remove_dir(data_dir, path):
 
 def _prune_caches(args, data_dir, filters):
     count = 0
-    distros, releases, streams, arches = filters
+    distros, releases, streams, arches, flavors = filters
     index_root = data_dir / "cache" / "index"
     if index_root.is_dir():
         for path in sorted(index_root.rglob("*.json")):
@@ -8702,7 +9302,8 @@ def _prune_caches(args, data_dir, filters):
             if ident is None:
                 continue
             distro, release, stream, arch, _suite = ident
-            identity = Identity(distro, release, stream, arch)
+            identity = Identity(distro, release, stream,
+                                DEFAULT_FLAVOR, arch)
             if not _prune_identity_matches(filters, identity):
                 continue
             reason, detail = _prune_classify_index(path)
@@ -8828,7 +9429,8 @@ def _prune_caches(args, data_dir, filters):
                         else:
                             continue
                         identity = Identity(
-                            distro, release, stream, canonical_arch(arch))
+                            distro, release, stream, DEFAULT_FLAVOR,
+                            canonical_arch(arch))
                         if not _prune_identity_matches(
                                 filters, identity, extra_releases):
                             continue
@@ -8888,7 +9490,7 @@ def _prune_duplicate_extractions(args, data_dir, filters):
         distro = str(km.get("distro") or "")
         if distro == "custom" or distro not in ADAPTERS:
             continue
-        identity = Identity(*km["identity"])
+        identity = normalize_identity(km["identity"])
         if not _prune_identity_matches(
                 filters, identity, (km.get("series"),)):
             continue
@@ -8896,7 +9498,8 @@ def _prune_duplicate_extractions(args, data_dir, filters):
     for identity in sorted(groups):
         adapter = ADAPTERS.get(identity.distro)
         lock_name = (f"fetch-{identity.distro}-{identity.release}-"
-                     f"{identity.stream}-{identity.arch}")
+                     f"{identity.stream}-{identity.flavor}-"
+                     f"{identity.arch}")
         with FileLock(data_dir, lock_name):
             entries = []
             for kernel_dir, km in list_identity_extractions(
@@ -9024,6 +9627,9 @@ def _load_unpublished_index(adapter, data_dir, identity, offline, refresh):
 
 def _kernel_matches_published_candidate(kernel_dir, km, cand):
     kernel_dir = Path(kernel_dir)
+    if normalize_identity(km).flavor != normalize_flavor(
+            cand.get("flavor")):
+        return False
     km_names = {kernel_dir.name, km.get("id"), km.get("canonical_id")}
     km_names.update(km.get("legacy_ids") or [])
     cand_names = {cand.get("id"), cand.get("canonical_id")}
@@ -9067,7 +9673,7 @@ def _prune_unpublished(args, data_dir, filters):
             print(f"skipped: source {distro or 'unknown'} for "
                   f"{kernel_dir} is unsupported; preserving extraction")
             continue
-        identity = Identity(*km["identity"])
+        identity = normalize_identity(km["identity"])
         if not _prune_identity_matches(
                 filters, identity, (km.get("series"),)):
             continue
@@ -9214,6 +9820,8 @@ def _clean_parse_filters(args):
     arches = set(parse_arch_args(getattr(args, "arch", None)))
     flavors = {str(f).strip().lower() for f in
                (getattr(args, "flavor", None) or []) if str(f).strip()}
+    if flavors:
+        validate_flavor_filters(flavors, "clean")
     kernels = [str(k).strip() for k in
                (getattr(args, "kernel", None) or []) if str(k).strip()]
     labels = [str(l).strip() for l in
@@ -9536,8 +10144,8 @@ def _clean_kernel_meta_matches(km, filters):
             str(km.get("arch") or "").lower() not in filters["arches"]:
         return False
     if filters["flavors"]:
-        flavor = str(km.get("flavor") or "generic").strip().lower()
-        if flavor not in filters["flavors"]:
+        if not flavor_matches_value(
+                km.get("distro"), km.get("flavor"), filters["flavors"]):
             return False
     return True
 
@@ -10538,11 +11146,22 @@ def _cmd_list(args):
     else:
         adapters = list(ADAPTERS.values())
     explicit_arches = parse_arch_args(getattr(args, "arch", None))
+    flavor_args = [f for f in (getattr(args, "flavor", None) or [])
+                   if str(f).strip()]
     suite_args = getattr(args, "suite", None) or []
     release_args = getattr(args, "release", None) or []
     stream_args = getattr(args, "stream", None) or []
     cands = []
+    flavor_errors = []
     for adapter in adapters:
+        try:
+            requested_flavors = adapter.canonical_flavors(flavor_args)
+        except HarnessError as e:
+            if distro_args or not flavor_args:
+                raise
+            print(f"warning: skipping {adapter.name}: {e}",
+                  file=sys.stderr)
+            continue
         try:
             suites = adapter.list_suites(
                 args, suite_args, release_args, stream_args)
@@ -10572,10 +11191,13 @@ def _cmd_list(args):
                     continue
                 try:
                     suite_cands = adapter.candidates_for_suite(
-                        suite, pkgs, arch, meta)
+                        suite, pkgs, arch, meta,
+                        flavors=requested_flavors)
                 except HarnessError as e:
                     if (release_args and stream_args) or explicit_rpm:
                         raise
+                    if requested_flavors:
+                        flavor_errors.append(str(e))
                     print(f"warning: skipping {adapter.name} {suite} "
                           f"{arch}: {e}", file=sys.stderr)
                     continue
@@ -10584,24 +11206,27 @@ def _cmd_list(args):
         cands = [c for c in cands
                  if re.search(args.grep, _candidate_search_text(c))]
     if not cands:
+        if flavor_errors and flavor_args:
+            fail(flavor_errors[0])
         if distro_args and (release_args or stream_args):
             fail("no kernels found for the requested filters")
         print("no kernels found")
         return
     pinned_names = _pinned_kernel_names(data_dir)
-    print(f"{'ID':56} {'LEGACY':28} {'VERSION':22} {'ARCH':5} "
-          f"{'DISTRO':8} {'RELEASE':11} {'STREAM':9} {'IMAGE':44} "
-          f"{'SIZE':>8} {'PIN':3}")
+    print(f"{'ID':60} {'LEGACY':28} {'VERSION':22} {'ARCH':5} "
+          f"{'FLAVOR':16} {'DISTRO':8} {'RELEASE':11} {'STREAM':9} "
+          f"{'IMAGE':44} {'SIZE':>8} {'PIN':3}")
     for c in cands:
         size = (c["image_size"] + c["headers_size"]) // (1024 * 1024)
         legacy = ",".join(c.get("legacy_ids") or []) or "-"
         names = {c.get("id"), c.get("canonical_id"),
                  *(c.get("legacy_ids") or [])}
         pinned = any(str(name) in pinned_names for name in names if name)
-        print(f"{c['id']:56} {legacy:28} {c['version']:22} "
-              f"{c['arch']:5} {c['distro']:8} {c['release']:11} "
-              f"{c['stream']:9} {c['image_pkg']:44} {size:6}MB "
-              f"{'yes' if pinned else '-':3}")
+        print(f"{c['id']:60} {legacy:28} {c['version']:22} "
+              f"{c['arch']:5} {c.get('flavor') or 'generic':16} "
+              f"{c['distro']:8} {c['release']:11} "
+              f"{c['stream']:9} {c['image_pkg'] or '-':44} "
+              f"{size:6}MB {'yes' if pinned else '-':3}")
 
 
 def resolve_pkg(suite, name, constraint, packages, want_version=None):
@@ -10671,7 +11296,9 @@ def _cmd_fetch(args):
         result = adapter.fetch(args, data_dir, cand, packages, meta)
     except HarnessError:
         identity = Identity(cand["distro"], cand["release"],
-                           cand["stream"], cand["arch"])
+                           cand["stream"],
+                           cand.get("flavor") or DEFAULT_FLAVOR,
+                           cand["arch"])
         existing = [d.name for d, _km in
                     list_identity_extractions(data_dir, identity)]
         if existing:
@@ -13787,6 +14414,8 @@ def cmd_build(args):
             "distro": km.get("distro"),
             "release": km.get("release"),
             "stream": km.get("stream"),
+            "flavor": normalize_identity(kref.identity).flavor
+            if kref.identity else km.get("flavor") or DEFAULT_FLAVOR,
             "arch": kernel_arch,
             "kernel_release": km.get("kernel_release"),
             "linux_src": linux_src,
@@ -15963,6 +16592,10 @@ def cmd_userland(args):
                      for k, v in bins.items()},
         "library_dirs": lib_dirs,
         "host_libs": sorted(lp.name for lp in external),
+        "kernel_id": None,
+        "canonical_id": None,
+        "identity": None,
+        "flavor": None,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2))
     if not args.keep_build:
@@ -17293,6 +17926,10 @@ def main():
                          "repeatable)")
     pl.add_argument("--arch", action="append",
                     help="architecture: amd64 or arm64 (repeatable)")
+    pl.add_argument("--flavor", action="append", metavar="FLAVOR",
+                    help="kernel flavor filter (repeatable; default: all "
+                         "published flavors; e.g. generic, rt, cloud, "
+                         "debug, lowlatency, unsigned, 16k)")
     pl.add_argument("--refresh", action="store_true",
                     help="refresh package indexes")
     pl.add_argument("--grep", help="filter kernel IDs/fields by regex")
@@ -17309,6 +17946,9 @@ def main():
                     help="stream: distro stream (default, backports, ga, hwe)")
     pf.add_argument("--arch", action="append",
                     help="architecture: amd64 or arm64 (default amd64)")
+    pf.add_argument("--flavor", metavar="FLAVOR",
+                    help="kernel flavor (default: generic; e.g. rt, cloud, "
+                         "debug, lowlatency, unsigned, 16k)")
     pf.add_argument("--latest", action="store_true",
                     help="pick latest kernel for the selected identity")
     pf.add_argument("--name", help="kernel suffix/token, e.g. 7.4")
@@ -17351,6 +17991,9 @@ def main():
                     help="limit prune to stream (repeatable)")
     pp.add_argument("--arch", action="append",
                     help="limit prune to architecture (repeatable)")
+    pp.add_argument("--flavor", action="append",
+                    help="limit prune to kernel flavor (repeatable; missing "
+                         "flavor metadata is treated as generic)")
     pp.add_argument("--dry-run", action="store_true",
                     help="report removals without deleting anything")
     pp.add_argument("--stale-age", type=float, default=PRUNE_STALE_AGE,
