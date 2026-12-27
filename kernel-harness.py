@@ -3669,7 +3669,7 @@ register_adapter(DebianAdapter())
 
 
 # Ubuntu adapter: Launchpad series discovery, apt pocket aggregation and
-# meta-package resolution.  Kept after the Debian adapter so shared Phase 1
+# meta-package resolution.  Kept after the Debian adapter so shared adapter
 # primitives stay untouched.
 
 
@@ -5319,8 +5319,8 @@ register_adapter(UbuntuAdapter())
 
 
 # Shared RPM repository metadata (repomd/primary) and Fedora adapter.
-# The repomd/primary and RPM-EVR helpers are also intended for the
-# RHEL-family adapters in a later phase.
+# The repomd/primary and RPM-EVR helpers are shared with the RHEL-family
+# adapters.
 
 
 
@@ -6729,7 +6729,7 @@ def build_fedora_manifest(cand, target_id, final_dir, staging, records,
         "and are not extracted",
         "kernel-devel prebuilt tools are target-arch and were not run",
         "module packages are recorded as metadata only for later boot "
-        "closure (Phase 7)",
+        "closure",
     ])
     if not disc.get("vmlinux_rel"):
         normalization_notes.append(
@@ -7683,7 +7683,7 @@ class FedoraAdapter(DistroAdapter):
         return selected, roles, module_info
 
     def module_package_lookup(self, data_dir, km):
-        # Selective RPM member extraction for boot closure is Phase 7.
+        # RPM module payloads are extracted during boot-module closure.
         return None
 
     @staticmethod
@@ -8841,7 +8841,7 @@ class RhelFamilyAdapter(DistroAdapter):
         return selected, roles, module_info
 
     def module_package_lookup(self, data_dir, km):
-        # Selective RPM member extraction for boot closure is Phase 7.
+        # RPM module payloads are extracted during boot-module closure.
         return None
 
     @staticmethod
@@ -12808,7 +12808,7 @@ def label_module_entries(label_dir, recipe):
 
 
 # ---------------------------------------------------------------------------
-# Phase 6: distro-aware build inputs, toolchains, host tools and runtime.
+# Distro-aware build inputs, toolchains, host tools and runtime.
 # ---------------------------------------------------------------------------
 
 ELF_ARCH_BY_MACHINE = {

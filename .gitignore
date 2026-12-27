@@ -5,15 +5,28 @@ harness.local.json
 
 # Python bytecode and caches
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.egg-info/
+.venv/
+venv/
+.tox/
 
 # Temporary/editor/OS junk
 *.swp
 *.swo
 *.tmp
+*.orig
+*.rej
+*.log
 *~
 .DS_Store
+.idea/
+.vscode/
 tests/tmp/

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Fixture tests for additional architectures (Phase E)."""
+"""Fixture tests for additional architectures."""
 
 import gzip
 import importlib.util

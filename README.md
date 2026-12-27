@@ -21,7 +21,8 @@ earlier versions remain usable through legacy aliases.
 
 Supported sources: Debian, Ubuntu, Fedora, AlmaLinux, RockyLinux, and optional
 RHEL proper through an explicitly configured repository. See
-[Supported sources](#supported-sources).
+[Supported sources](#supported-sources) and
+[Known limitations and deferred work](#known-limitations-and-deferred-work).
 
 One run needs only:
 
@@ -38,21 +39,32 @@ behavior.
 
 ## Repository layout and files
 
-`~/workspace/vm/kernel-harness/` is the standalone git repository root. It
-contains the real CLI source (not a symlink), `README.md`, `LICENSE`
-(GPL-2.0-or-later), `.gitignore`, and an optional ignored local config
+[HeapToad/kernel-harness](https://github.com/HeapToad/kernel-harness) is the
+standalone public git repository (default branch `main`; examples show the
+checkout directory as `~/workspace/vm/kernel-harness/`). It contains the CLI
+source `kernel-harness.py`, `README.md`, `CONTRIBUTING.md`, `LICENSE`
+(GPL-2.0-or-later), `.gitignore`, a small `Makefile`, `recipes/`, `tests/`,
+`docs/recipe-authoring.md`, and an optional ignored local config
 `harness.local.json`. Runtime state lives under `data/` and is gitignored.
-The harness source and documentation are licensed GPL-2.0-or-later; see
-`LICENSE` for the full text.
+The harness source, documentation and recipes are licensed GPL-2.0-or-later;
+see `LICENSE` for the full text and `CONTRIBUTING.md` for contribution rules.
 
 | Path | Purpose |
 |---|---|
 | `<repo>/kernel-harness.py` | Fetch/list/pin/unpin/prune/clean/recipe/build/test/shell/run/userland/qga/stop CLI |
 | `<repo>/recipes/` | Drop-in recipe directories (`recipes/openzfs/`, generic `recipes/example-kbuild/`); all project-specific build/module/test/userland glue lives here |
-| `<repo>/tests/` | Stdlib-only fixture tests for clean, pinning, prune, recipes, flavors and architectures (temp data dirs; no real data changes) |
+| `<repo>/tests/` | Stdlib-only fixture and repository-hygiene tests for clean, pinning, prune, recipes, flavors, architectures and docs/ignore rules (temp data dirs; no real data changes) |
+| `<repo>/CONTRIBUTING.md` | Contribution rules, testing/host-mutation expectations and commit/PR guidance |
+| `<repo>/docs/recipe-authoring.md` | Short recipe walkthrough using `example-kbuild`; README remains canonical for the schema/ABI/checklist |
+| `<repo>/Makefile` | Non-destructive shortcuts: `make test`, `make recipe-validate`, `make check` |
 | `<repo>/data/` | Default data directory (override with `--data-dir` or `KERNEL_HARNESS_DIR`) |
 | `<repo>/harness.local.json` | Optional ignored local config, e.g. `{"test_payload": "/abs/path/init.c", "source_repo": "/path/to/zfs", "default_recipe": "openzfs"}` |
 | external test payload | Optional C source kept outside the repo (for OpenZFS: `.meta/workflow/kernel-harness/init.c`); compiled as `/test/payload` |
+
+Convenience targets: `make test` runs the stdlib fixture/hygiene tests,
+`make recipe-validate` runs static recipe validation, and `make check` runs
+both (each uses `PYTHONDONTWRITEBYTECODE=1 python3 -B`). None of them touches
+`data/`, deletes files, uses sudo/network or mutates the host.
 
 The optional external test payload is resolved in this priority order:
 `--test-payload PATH` (`test`, `run`, `shell`), `KERNEL_HARNESS_TEST_PAYLOAD`,
@@ -192,7 +204,7 @@ of silently excluding packages.
 | Ubuntu | Non-EOL series from Launchpad (`Active Development`, `Current Stable Release`, `Supported`); numeric (`24.04`) or codename (`noble`) accepted; `--release` override | `ga`, `hwe`, `backports` (only when published) | `amd64`, `arm64`, `riscv64`, `ppc64le`, `s390x`, `armhf` (`i386` is explicitly unsupported: Ubuntu publishes no i386 linux-image kernels) | amd64: `https://archive.ubuntu.com/ubuntu`; arm64/riscv64/ppc64le/s390x/armhf: `https://ports.ubuntu.com/ubuntu-ports` (`binary-<repo_arch>`, `ppc64le` -> `ppc64el`); pockets `<series>`, `-updates`, `-security`, `-backports` | Per-flavor meta `linux-image-generic`/`-lowlatency`/`-realtime`/`-virtual`/`-kvm`/`-edge`/`-aws`/`-azure`/`-gcp`/`-oem`/`-gke`/`-ibm`/`-oracle`/`-nvidia`/`-intel-iotg`/`-generic-64k`/... resolved to concrete `linux-image-<rel>-<flavor>` or `linux-image-unsigned-<rel>-<flavor>`; headers arch/common (`linux-headers-*`, vendor `linux-<flavor>-headers-*`/`linux-<vendor>-<ver>-headers-*`), `linux-modules-*`, `linux-modules-extra-*` metadata, `linux-base` | Flavors include `generic`, `lowlatency`, `realtime` (alias `rt`), `unsigned`, `virtual` (alias `cloud`), `kvm`, `edge`, `aws`, `azure`, `gcp`, `oem`, `gke`, `ibm`, `oracle`, `nvidia`, `intel-iotg` (alias `intel`) and `*‑64k` variants (`64k` alias -> `generic-64k`), plus `azure-fde`, `azure-nvidia`, `gkeop`, `vmware`, `raspi`, etc.; ports arches publish generic/virtual/edge and vendor variants (noble verified for riscv64/ppc64el/s390x/armhf). `realtime` is published only in newer series (verified 26.10; absent in 24.04/22.04/20.04); exact-series HWE required; backports currently publish no kernel packages and report `unpublished`; SHA512-only metadata accepted for development series; `trusty` uses `Release` + `Packages.gz` |
 | Fedora | Currently supported numeric releases from Bodhi (verified F44/F45), fallback directory listing; `--release` override | `default` (GA + updates) | `amd64`, `arm64` (repo `x86_64`/`aarch64`); `riscv64`, `ppc64le`, `s390x`, `armhf`, `i386` are explicitly unsupported (404/no repo) | `https://dl.fedoraproject.org/pub/fedora/linux/releases/<rel>/Everything/<repo_arch>/os` and `.../updates/<rel>/Everything/<repo_arch>` (no `/os`); repomd -> primary `.xml.zst`/`.gz`/`.xz` | `generic`: `kernel-core`, `kernel-devel`, `kernel-devel-matched`, `kernel-headers`, module packages `kernel-modules-core`/`kernel-modules`/`kernel-modules-extra`; `debug`: `kernel-debug-core`, `kernel-debug-devel`, `kernel-debug-devel-matched`, `kernel-debug-modules-*` plus `kernel-headers`; `rt`: `kernel-rt-*` when published; `uki-virt`: explicit unsupported (no direct vmlinuz path) | `kernel-debuginfo*` is never mapped as bootable; generic headers/devel and modules selected per exact family EVR; `kernel-headers` may be independently versioned; `updates-testing`, rawhide, EPEL and non-x86_64/aarch64 arches excluded; arm64 ships DTBs; explicit `--arch` returns `architecture '<arch>' is not supported for fedora; supported: amd64, arm64` |
 | AlmaLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream; separate RT repo auto-fetched when present) | `amd64`, `arm64`, `ppc64le`, `s390x`; `riscv64`, `armhf`, `i386` explicitly unsupported | `https://repo.almalinux.org/almalinux/<major>/{BaseOS,AppStream,RT}/<repo_arch>/os` (repo arch `ppc64le`/`s390x`; RT repo optional; 404 ignored) | `generic`: `kernel-core`, `kernel-devel`, `kernel-devel-matched` when present, `kernel-headers`, module packages metadata-only; `debug`: `kernel-debug-core`/`kernel-debug-devel*`/`kernel-debug-modules-*` plus `kernel-headers`; `rt`: `kernel-rt-core`, `kernel-rt-devel`, `kernel-rt-modules-core`/`modules`/`modules-extra` (major 8 keeps modules in core) plus `kernel-headers`; `uki-virt`: explicit unsupported | RT lives in the separate `<major>/RT/<repo_arch>/os` repository, fetched automatically for AlmaLinux/RockyLinux when published; headers EVR strict for generic, independent `kernel-headers` allowed for RT/debug; major 8: modules inside `kernel-core`; repomd signatures verified live with downloaded repo keys. Live probes: Alma 8/9/10 ppc64le/s390x publish generic/debug kernels; RT repository responds on ppc64le/s390x but has no `kernel-rt-core` for those arches (explicit error) |
-| RockyLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream; separate RT repo auto-fetched when present) | `amd64`, `arm64`, `ppc64le`, `s390x`; `riscv64`, `armhf`, `i386` explicitly unsupported (Rocky 10 also serves a riscv64 repository but it is intentionally not enabled in this phase) | `https://dl.rockylinux.org/pub/rocky/<major>/{BaseOS,AppStream,RT}/<repo_arch>/os` (RT repo optional) | Same RPM family/flavors and per-major variants as AlmaLinux | RT repo verified for Rocky 8 amd64 and Rocky 9/10 amd64+arm64; Rocky 8 arm64 has no RT repo; Rocky 9/10 ppc64le and s390x publish generic/debug kernels (RT repo has no `kernel-rt-core` for ppc64le/s390x; explicit missing-package error); Rocky 8 ppc64le/s390x repositories are missing (explicit error) |
+| RockyLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream; separate RT repo auto-fetched when present) | `amd64`, `arm64`, `ppc64le`, `s390x`; `riscv64`, `armhf`, `i386` explicitly unsupported (Rocky 10 also serves a riscv64 repository but it is intentionally not enabled) | `https://dl.rockylinux.org/pub/rocky/<major>/{BaseOS,AppStream,RT}/<repo_arch>/os` (RT repo optional) | Same RPM family/flavors and per-major variants as AlmaLinux | RT repo verified for Rocky 8 amd64 and Rocky 9/10 amd64+arm64; Rocky 8 arm64 has no RT repo; Rocky 9/10 ppc64le and s390x publish generic/debug kernels (RT repo has no `kernel-rt-core` for ppc64le/s390x; explicit missing-package error); Rocky 8 ppc64le/s390x repositories are missing (explicit error) |
 | RHEL proper | Explicit major (e.g. `9`) | `default` | `amd64`, `arm64`, `ppc64le`, `s390x`; `riscv64`, `armhf`, `i386` explicitly unsupported | Only via `RHEL_REPO_URL` or `RHEL_REPOS`; `file://` allowed; optional HTTP Basic auth; repo arch `ppc64le`/`s390x`; base URL tokens `{major}`, `{repo}`/`{repo_kind}`, `{arch}`/`{repo_arch}` | Same RPM family/flavors as AlmaLinux/RockyLinux (generic, debug, rt, uki-virt unsupported) | Subscription-gated without config; RT requires the configured repository URLs to include the RT repository; no live RHEL access used; configured repo/arch mapping validated with local `file://` fixtures and unit tests |
 
 ### Kernel flavors and verified matrix
@@ -215,7 +227,7 @@ fetch/build/boot results):
 |---|---|---|---|---|
 | Debian | bookworm, bullseye, trixie (`default` + `backports`) | amd64 | `generic`, `cloud`, `rt`, `unsigned`, `cloud-unsigned`, `rt-unsigned` | `debug`/`dbg`: only `linux-image-*-dbg` debug-symbol packages exist, not bootable; `16k`: arm64-only error |
 | Debian | bookworm, trixie (`default` + `backports`) | arm64 | `generic`, `cloud`, `rt`, `unsigned`, `cloud-unsigned`, `rt-unsigned`, `16k`, `16k-unsigned` | `debug`/`dbg`: debug-symbol packages only |
-| Debian | forky, sid, experimental | amd64, arm64 | Same metadata-driven discovery (not individually re-probed in Phase D); use `list` to see what is published | Same debuginfo-only and arm64-only rules apply |
+| Debian | forky, sid, experimental | amd64, arm64 | Same metadata-driven discovery (not individually re-probed for this matrix); use `list` to see what is published | Same debuginfo-only and arm64-only rules apply |
 | Ubuntu | 24.04 (`ga`/`hwe`), 22.04/20.04 metadata | amd64 | `generic`, `lowlatency`, `unsigned`, `virtual` (alias `cloud`), `kvm`, `edge`, `aws`, `azure`, `gcp`, `oem`, `gke`, `ibm`, `oracle`, `nvidia`, `intel-iotg` (alias `intel`), `azure-fde`, `gkeop`, `vmware`, `nvidia-lowlatency` and other published vendor variants | `realtime`/`rt` not published for 24.04/22.04/20.04 (explicit "not published" error); `backports` publish no kernel packages; vendor flavors missing headers/modules fail with a specific missing-package error |
 | Ubuntu | 26.04, 26.10, 27.04 (`ga`/`hwe`) | amd64 | `generic`, `lowlatency`, `realtime` (alias `rt`), `unsigned`, `virtual`, vendor variants; live 26.10 GA/HWE realtime fetch/build/boot verified | `backports` have no realtime kernels (skipped with warning when listing all streams; explicit error if only that stream is selected) |
 | Ubuntu | 24.04 (`ga`/`hwe`) | arm64 | `generic`, `generic-64k` (alias `64k`) and published vendor/64k variants; `list` resolved `ubuntu-24.04-ga-generic-64k-arm64-6.8.0-163-generic-64k` | Same unavailable-vendor/missing-package rules |
@@ -228,13 +240,13 @@ fetch/build/boot results):
 | RockyLinux | 9, 10 (`default`, separate RT repo) | amd64, arm64 | `generic`, `debug`, `rt` | `uki-virt` unsupported |
 | RHEL proper | Configured major | amd64, arm64 | `generic`, `debug`, and `rt` if the configured RHEL repository URLs include RT packages | Subscription-gated without configuration; `uki-virt` unsupported; RT requires configuring the RT repository URL |
 
-### Architecture support matrix (Phase E)
+### Architecture support matrix
 
 Canonical architectures are `amd64`, `arm64`, `riscv64`, `ppc64le`, `s390x`,
 `armhf` and `i386`. Input aliases (`x86_64`, `aarch64`, `riscv`/`rv64`,
 `ppc64el`/`powerpc64le`, `arm32`/`armv7l`, `x86`/`i686`, `ia32`) normalize to
 the canonical name; each adapter accepts only architectures published by that
-distro/release. The matrix below records Phase E live verification on
+distro/release. The matrix below records live verification on
 2026-12-27 (temporary data directories; real `data/` unchanged). "Built" means
 the generic `example-kbuild` module cross-built against extracted Ubuntu or
 RHEL-family headers; Debian non-amd64 module builds are blocked by the
@@ -523,6 +535,12 @@ not require editing `kernel-harness.py`. The repository ships:
 - `recipes/example-kbuild/` — minimal generic out-of-tree `kbuild` example and
   template (`recipe.json` + `src/example_kbuild.c`/`Makefile`).
 
+Recipe JSON manifests cannot carry comments; the repository and its recipes
+are GPL-2.0-or-later (see `LICENSE`/`CONTRIBUTING.md`), and example/hook source
+files carry SPDX headers. `docs/recipe-authoring.md` is a short walkthrough
+using `example-kbuild`; `README.md` below is the canonical schema/ABI/checklist
+reference.
+
 The core contains no OpenZFS identifiers or OpenZFS test code; project-specific
 names such as `spl.ko`, `zfs.ko`, `spl_taskq_thread_bind`, `zpool`/`zfs`/`zdb`/
 `zinject`, `--enable-debug`, `/etc/zfs`, and the external payload's `hb_*`
@@ -757,8 +775,9 @@ nested recipe-qualified directories.
 8. Ensure `recipe validate` succeeds, placeholders/paths/hooks are safe, no
    kernel acquisition/QEMU/host module load/root/package install logic is in the
    recipe, and outputs validate by ELF arch/vermagic.
-9. Add fixture tests and docs for new behavior; run the full unittest suite.
-   The shipped `example-kbuild` recipe is the minimal template.
+9. Add fixture tests and docs for new behavior; run `make check` (the full
+   unittest suite plus `recipe validate`). The shipped `example-kbuild` recipe
+   is the minimal template.
 
 ## CLI
 
@@ -886,7 +905,7 @@ $K build ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic --label base --ref open
 
 # Specific branch/ref with faster no-debug build
 $K build fedora-44-default-generic-amd64-7.3.11-200.fc44.x86_64 \
-  --label phase8 --ref cpu-isolation --no-debug --jobs 6
+  --label cpu-isolation --ref cpu-isolation --no-debug --jobs 6
 
 # Legacy/custom IDs work unchanged
 $K build trixie-6.12.117+deb13 --label patched
@@ -1058,9 +1077,9 @@ SSH="ssh -i ~/workspace/vm/kernel-harness/data/cache/ssh/id_ed25519 -p PORT \
 $SSH 'uname -r; echo hi > /mnt/host/from-guest'
 
 # Run a command/script in the guest, capture output, propagate rc, poweroff
-$K run fedora-44-default-generic-amd64-7.3.11-200.fc44.x86_64 --label phase8 \
+$K run fedora-44-default-generic-amd64-7.3.11-200.fc44.x86_64 --label example \
   --cmd 'uname -r; echo HB_RUN_OK'
-$K run almalinux-9-default-generic-amd64-5.14.0-741.38.1.el9_9.x86_64 --label phase8 \
+$K run almalinux-9-default-generic-amd64-5.14.0-741.38.1.el9_9.x86_64 --label example \
   --cmd 'uname -r; echo HB_RUN_OK'    # 9p unavailable warning; embedded cmd works
 
 # Drive the guest agent QMP socket of a running detached guest (amd64)
@@ -1264,7 +1283,7 @@ with an explicit deferral error. Its manifest records `arch`, `recipe`
 
 ```sh
 $K userland patched --worktree-diff
-$K run ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic --label phase8 --userland patched --cmd '
+$K run ubuntu-24.04-ga-generic-amd64-6.8.0-163-generic --label patched --userland patched --cmd '
   uname -r
   . /mnt/host/env.sh
   zpool version
@@ -1582,10 +1601,10 @@ unchanged):
   `--keep-debs` retained packages; `prune` dry-run/filter/duplicate/stale temp/
   expired index/non-removal/idempotence; lock timeout error and concurrent
   same-identity fetch serialization.
-- **Clean/pin/unpublished prune (Phase B fixture/temp tests):** 23 stdlib tests
-  (part of the 49-test Phase D suite; 62 total after adding `test_arches.py`)
-  run with
-  `python3 -B -m unittest discover -s tests -v` in temp data dirs:
+- **Clean/pin/unpublished prune (stdlib fixture/temp tests):** 23 stdlib tests
+  in `tests/test_kernel_harness.py` run with
+  `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v`
+  (or `make test`) in temp data dirs:
   every `clean` scope dry-run/prompt/actual, filters/`--older-than`, custom and
   pinned behavior, `clean all` SSH-key/pin flag combinations, escaping-symlink
   and dangerous-root safety, active-guest/held-lock refusal, PID/lock-safe
@@ -1594,7 +1613,7 @@ unchanged):
   `prune --unpublished` online-cache/offline/stale-cache/missing/corrupt/
   unavailable/zero-candidate behavior. Real data inventory hash was unchanged
   by read-only fetch-reuse and manifest-path checks.
-- **Recipes (Phase C fixture/temp tests):** 14 standard-library tests in
+- **Recipes (stdlib fixture/temp tests):** 14 standard-library tests in
   `tests/test_recipes.py` run in temp data dirs (no network, no real-data
   mutation) and cover recipe loading/hash/selection (flag/env/local config,
   clear no-recipe error), static validation errors (JSON/schema/name, unknown
@@ -1613,11 +1632,11 @@ unchanged):
   bookworm-6.1.0-50 --label patched --mode isolcpus --bind 0` passed through
   the external payload (`HB_RESULT PASS threads=12 bind=0 expect=0-1
   check=exact`); a full OpenZFS recipe `commands` build (`--recipe openzfs
-  --label phasec-openzfs --jobs 8`) built valid `spl.ko`/`zfs.ko` (then removed);
+  --jobs 8`) built valid `spl.ko`/`zfs.ko` (then removed);
   a generic `example-kbuild` module built against bookworm, loaded in QEMU via
   `/test/modules.conf` (`loaded example_kbuild (example_kbuild.ko)`) and
   appeared in `/proc/modules`; all temp build/log outputs were removed.
-- **Flavors and RT-first validation (Phase D, live metadata + temp data dirs,
+- **Flavors and RT-first validation (live metadata + temp data dirs,
   2026-12-27):** `list` live metadata probes confirmed Debian `bookworm`/
   `bullseye`/`trixie` amd64 + `bookworm`/`trixie` arm64 flavors (generic,
   cloud, rt, unsigned, cloud-unsigned, rt-unsigned, arm64 16k/16k-unsigned;
@@ -1689,7 +1708,7 @@ unchanged):
     `trixie`/`ubuntu`/`fedora`/`alma`/`rocky` amd64 list/fetch plus Debian and
     Fedora amd64 build/test regressions all passed in the same temp data dir.
 
-- **Additional architectures (Phase E, 2026-12-27, temp data dirs; real
+- **Additional architectures (2026-12-27, temp data dirs; real
   `data/` unchanged):** default-list/alias/fixture tests plus live probes
   across Debian trixie/bookworm/trixie-backports, Ubuntu noble ports, Fedora
   44, AlmaLinux 8/9/10 and RockyLinux 9/10. Live fetch/build/boot results:
@@ -1726,21 +1745,35 @@ unchanged):
   ppc64le/s390x/armhf/i386, Debian release/arch mismatches, Alma/Rocky
   riscv64/armhf/i386, Rocky 8 ppc64le/s390x missing repos; Alma/Rocky ppc64le/
   s390x list verified; host prerequisites (cross toolchains, QEMU packages,
-  OpenSBI) present and never installed by the harness. Full stdlib suite now
-  runs **62 tests** (`test_kernel_harness.py` 23, `test_recipes.py` 14,
-  `test_flavors.py` 12, new `test_arches.py` 13), all OK.
+  OpenSBI) present and never installed by the harness. The full stdlib suite ran 62 tests at that point (`test_kernel_harness.py` 23, `test_recipes.py`
+  14, `test_flavors.py` 12, `test_arches.py` 13), all OK.
+- **Repository hygiene and docs (2026-12-27):** added
+  `tests/test_repo_hygiene.py` (7 stdlib tests) covering shipped recipe
+  validation, expected CLI subcommands, `.gitignore` coverage, no tracked
+  runtime data/secrets/personal home paths, SPDX GPL-2.0-or-later headers and
+  documentation pointers. `make check` runs the full suite plus
+  `recipe validate`; tracked-file scans found no secrets/personal paths, and
+  `data/` plus `harness.local.json` remain ignored/untracked. Read-only cached
+  reuse checks (`fetch --id`, `build`, `userland`) left the real `data/`
+  inventory unchanged. Full stdlib suite now runs **69 tests**
+  (`test_kernel_harness.py` 23, `test_recipes.py` 14, `test_flavors.py` 12,
+  `test_arches.py` 13, `test_repo_hygiene.py` 7), all OK.
 
-Blocked/skipped and explicit limitations:
+### Known limitations and deferred work
 
-- **Debian arm64 module cross-build** is blocked by Debian's prebuilt-only
-  `linux-kbuild-*` arm64 package (no kbuild tool sources to rebuild host tools
-  on amd64; exact package-gap error). The same Debian kbuild source gap blocks
-  module cross-builds for Debian riscv64/ppc64le/s390x/armhf/i386 on this
-  amd64 host (verified exact errors listing missing `kallsyms`, `unifdef`,
-  `fixdep`, `genksyms`, `recordmcount`, `kconfig/conf`, `modpost` sources);
-  acquisition, image format detection, moduleless QEMU boot and SSH/9p rootfs
-  were validated for these arches. Use full kernel source, matching host-arch
-  kbuild tools, or an arch host to build modules.
+Explicit unsupported targets and deferred/optional future work:
+
+- **Debian non-amd64 module cross-build** is blocked by Debian's
+  prebuilt-only `linux-kbuild-*` packages, which ship target-arch tools without
+  kbuild tool sources to rebuild host tools on amd64 (exact package-gap error;
+  includes arm64). The same gap blocks module cross-builds for Debian
+  riscv64/ppc64le/s390x/armhf/i386 on this amd64 host (verified exact errors
+  listing missing `kallsyms`, `unifdef`, `fixdep`, `genksyms`, `recordmcount`,
+  `kconfig/conf`, `modpost` sources); i386 additionally lacks a 32-bit host
+  loader (`libc6:i386` absent). Acquisition, image format detection,
+  moduleless QEMU boot and SSH/9p rootfs were validated for these arches.
+  This is deferred/optional future work: use full kernel source, matching
+  host-arch kbuild tools, or an arch host to build modules.
 - **New architecture host/QEMU constraints:** ppc64le uses `-cpu power9`
   because RHEL-family 9/10 kernels fault on POWER8 in QEMU pseries; riscv64
   requires OpenSBI firmware (`opensbi`) and uses `-cpu rv64` (QEMU 7.2 lacks
@@ -1750,17 +1783,19 @@ Blocked/skipped and explicit limitations:
   isolcpus` reported thread masks `0-3` (FAIL) while `--mode none` passed;
   this reflects the tested kernel's isolation behavior, not a harness skip.
 - **OpenZFS on new architectures:** Ubuntu noble riscv64 and s390x build and
-  load `spl.ko`/`zfs.ko`; Ubuntu noble ppc64le fails upstream at modpost on
-  GPL-only `cpu_feature_keys`; Ubuntu noble armhf fails upstream on the 32-bit
-  `ZFSCTL_INO_SNAPDIR` overflow warning-as-error; Debian non-amd64 cannot
-  build modules on this amd64 host due the kbuild source gap; Ubuntu i386 is
-  not published. The generic `example-kbuild` recipe is the portable module
-  build fallback where OpenZFS fails.
+  load `spl.ko`/`zfs.ko`; s390x `test --mode isolcpus` reports masks `0-3`
+  (observed kernel isolation mismatch) while `--mode none` passes; Ubuntu
+  noble ppc64le fails upstream at modpost on GPL-only `cpu_feature_keys`;
+  Ubuntu noble armhf fails upstream on the 32-bit `ZFSCTL_INO_SNAPDIR`
+  overflow warning-as-error; Debian non-amd64 cannot build modules on this
+  amd64 host due the kbuild source gap; Ubuntu i386 is not published. The
+  generic `example-kbuild` recipe is the portable module build fallback where
+  OpenZFS fails.
 - **AlmaLinux/RockyLinux ppc64le/s390x:** repositories publish generic/debug
   kernels; the optional RT repository responds but has no `kernel-rt-core` for
   ppc64le/s390x (explicit error); Rocky 8 ppc64le/s390x repositories are
   missing; Rocky 10 serves a riscv64 repository but riscv64 is intentionally
-  not enabled for Alma/Rocky in Phase E. These kernels do not ship 9p modules
+  not enabled for Alma/Rocky. These kernels do not ship 9p modules
   (or `CONFIG_NET_9P` is disabled); `/mnt/host` share is unavailable while
   embedded `run --cmd`, `test`, and SSH shell work.
 - **Flavor validation coverage:** full fetch/build/boot was validated for
@@ -1769,9 +1804,11 @@ Blocked/skipped and explicit limitations:
   Fedora 44 debug (generic example module only). Other published flavors
   (Ubuntu vendor/64k/edge/virtual/kvm, Fedora debug OpenZFS build, Debian
   arm64 RT/cloud/16k cross-build, Rocky RT live build) were verified at
-  metadata discovery/package-resolution level only; live `list`/`fetch`
-  should be run before relying on them. Debian `debug` is debuginfo-only and
-  Fedora/RHEL `uki-virt` is not direct-bootable (both explicit errors).
+  metadata discovery/package-resolution level only. Vendor flavors and
+  architectures are verified only where this document states live results;
+  live `list`/`fetch` should be run before relying on metadata-only entries.
+  Debian `debug` is debuginfo-only and Fedora/RHEL `uki-virt` is not
+  direct-bootable (both explicit errors).
 - **Fedora/RHEL debug kernels and OpenZFS:** Fedora 44 debug enables
   `CONFIG_KASAN=y`/`CONFIG_LOCKDEP=y`/`CONFIG_DEBUG_LOCK_ALLOC=y`/
   `CONFIG_DEBUG_MUTEXES=y`; the non-GPL OpenZFS module build fails at modpost
@@ -1786,13 +1823,16 @@ Blocked/skipped and explicit limitations:
   (embedded command/test modes still work). AlmaLinux arm64 has no RT
   repository; Rocky 8 arm64 has no RT repository. Configured RHEL repositories
   must include their RT repository URL for `--flavor rt`.
-- **RHEL live access is unverified**; no credentials/subscription were used.
-  Only the subscription-gated error path and a local `file://` repository
-  fixture were validated.
-- **Arm64 userland export is deferred** (`userland` is amd64-host-only);
-  amd64 userland export shared with an arm64 guest is rejected clearly. Arm64
-  QGA runtime is deferred; `qga` reports an explicit unavailable error when
-  state records `qga_available: false`.
+- **RHEL proper is subscription/config-gated:** live access is unverified; no
+  credentials/subscription were used. Only the subscription-gated error path
+  and a local `file://` repository fixture were validated.
+- **Non-amd64 userland export and QGA are deferred:** `userland` is
+  amd64-host-only (non-amd64 exports fail clearly), and `qga` reports an
+  explicit unavailable error when state records `qga_available: false`.
+  Additional flavors/arches (for example Rocky 10 riscv64, extra vendor
+  kernels, Debian non-amd64 module cross-build) are deferred/optional work and
+  are enabled only when explicitly implemented and documented; verify any
+  advertised matrix with live `list`.
 - **GPG verification is best-effort:** package/metadata checksums are mandatory
   (SHA256, or SHA512 when that is the only published hash, with computed SHA256
   always stored), while GPG status is recorded truthfully. Ubuntu archive and
@@ -1822,8 +1862,13 @@ Blocked/skipped and explicit limitations:
   `--arch` and `--grep` to narrow it.
 - **Existing custom kernels** lack distro metadata; they are exempt from
   adapter list/refresh/prune and remain buildable/testable through their IDs.
-- **No host kernel module load, host pool, sudo, package install or git commit**
-  is performed by the harness or validation.
+- **External test payload:** OpenZFS-specific test code/protocol stays outside
+  the repository and is supplied via `--test-payload`,
+  `KERNEL_HARNESS_TEST_PAYLOAD` or `test_payload` in `harness.local.json`; the
+  core contains no OpenZFS identifiers or tests, and `example-kbuild` is the
+  portable generic module recipe.
+- **No host kernel module load, host pool, sudo or package install** is
+  performed by the harness or validation.
 
 ## Example matrix loop
 
