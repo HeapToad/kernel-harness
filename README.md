@@ -9,12 +9,15 @@ those headers on the host, and boots the kernel with a tiny generated initramfs
 in QEMU. Recipes are drop-in JSON manifests under `recipes/<name>/`; this
 repository ships an OpenZFS recipe (`recipes/openzfs/recipe.json`) and a
 minimal generic `kbuild` example (`recipes/example-kbuild/`). It supports
-**amd64** and **arm64** as first-class canonical architectures and first-class
-per-distro kernel **flavors** (`generic` default, plus RT/realtime, cloud,
-lowlatency, debug, unsigned, vendor, edge and page-size flavors where
-published) for kernel acquisition, module builds and guest boot tests.
-Debian behavior, cached kernels, build labels and custom kernels from earlier
-versions remain usable through legacy aliases.
+**amd64**, **arm64**, **riscv64**, **ppc64le**, **s390x**, **armhf** and
+**i386** as canonical architectures (accepted aliases include `x86_64`,
+`aarch64`, `riscv`/`rv64`, `ppc64el`/`powerpc64le`, `arm32`/`armv7l` and
+`x86`/`i686`; each distro accepts only architectures it publishes) and
+first-class per-distro kernel **flavors** (`generic` default, plus RT/realtime,
+cloud, lowlatency, debug, unsigned, vendor, edge, page-size and 32-bit PAE/LPAE
+flavors where published) for kernel acquisition, module builds and guest boot
+tests. Debian behavior, cached kernels, build labels and custom kernels from
+earlier versions remain usable through legacy aliases.
 
 Supported sources: Debian, Ubuntu, Fedora, AlmaLinux, RockyLinux, and optional
 RHEL proper through an explicitly configured repository. See
@@ -46,7 +49,7 @@ The harness source and documentation are licensed GPL-2.0-or-later; see
 |---|---|
 | `<repo>/kernel-harness.py` | Fetch/list/pin/unpin/prune/clean/recipe/build/test/shell/run/userland/qga/stop CLI |
 | `<repo>/recipes/` | Drop-in recipe directories (`recipes/openzfs/`, generic `recipes/example-kbuild/`); all project-specific build/module/test/userland glue lives here |
-| `<repo>/tests/` | Stdlib-only fixture tests for clean, pinning, prune, recipes and flavors (temp data dirs; no real data changes) |
+| `<repo>/tests/` | Stdlib-only fixture tests for clean, pinning, prune, recipes, flavors and architectures (temp data dirs; no real data changes) |
 | `<repo>/data/` | Default data directory (override with `--data-dir` or `KERNEL_HARNESS_DIR`) |
 | `<repo>/harness.local.json` | Optional ignored local config, e.g. `{"test_payload": "/abs/path/init.c", "source_repo": "/path/to/zfs", "default_recipe": "openzfs"}` |
 | external test payload | Optional C source kept outside the repo (for OpenZFS: `.meta/workflow/kernel-harness/init.c`); compiled as `/test/payload` |
@@ -79,12 +82,13 @@ cache/
   pkgs/<distro>/<release>/<arch>/<filename>       package cache (transient; kept with --keep-debs/--keep-packages)
   tmp/                                            atomic staging (cleaned on failure)
   locks/                                          fcntl.flock lock files
-  boot-images/<safe>.img + .json                  derived normalized arm64 boot images + metadata
+  boot-images/<safe>.img + .json                  derived normalized arm64 boot images + per-arch image metadata
   tool-libs/<distro>-<arch>-<libc>-<version>/     newer libc for packaged host build tools
   rootfs/, rootfs.stamp, init, init.stamp         amd64 base rootfs + compiled payload cache/stamp
   busybox/busybox, dropbear/, qga/root/, ssh/     amd64 guest helpers and harness SSH key
   arm64/rootfs, arm64/rootfs.stamp, arm64/init    arm64 base rootfs + stamp
   arm64/busybox/busybox, arm64/dropbear/          arm64 guest helpers (no QGA)
+  riscv64/, ppc64le/, s390x/, armhf/, i386/       per-arch rootfs/init/busybox/dropbear caches (no QGA)
   debs/<suite>/                                   legacy Debian helper deb cache
 kernels/<id>/
   root/                                           extracted package payload
@@ -116,17 +120,22 @@ and packages add up; use `prune` for cache hygiene and see
 
 Present on the verification host (Debian 12 bookworm, x86_64, GCC 12.2.0):
 `python3` (stdlib only), `dpkg-deb`, `rpm`, `rpm2cpio`, `cpio`, `xz`, `zstd`,
-`gzip`, `bzip2`, `gpg`, `gpgv`, `pahole`, `objcopy`, `readelf`, `qemu-system-x86_64`
-(with `virtio-9p-pci`, `virtio-serial-pci` and standard virtio devices), `gcc`,
-`make`, `patch`, `flex`, `bison`, `bc`, `ssh`/`ssh-keygen`.
+`gzip`, `bzip2`, `gpg`, `gpgv`, `pahole`, `objcopy`, `readelf`, `gcc`, `make`,
+`patch`, `flex`, `bison`, `bc`, `ssh`/`ssh-keygen`; QEMU binaries
+`qemu-system-x86_64`, `qemu-system-aarch64`, `qemu-system-riscv64`,
+`qemu-system-ppc64`, `qemu-system-s390x`, `qemu-system-arm`,
+`qemu-system-i386` with their virtio/9p/serial devices (PCI, and CCW on s390x);
+OpenSBI dynamic firmware for riscv64 (`opensbi`).
 
 The harness never invokes sudo or package managers, never loads modules on the
 host, and never creates host pools. Install host prerequisites manually; all
 module loading and boot tests happen inside QEMU guests. Missing required
-tools fail with exact command/package prerequisites. Arm64 guest rootfs helpers
-are cross-built; `crypt()` is probed with the selected compiler and, when
-absent from the cross sysroot, static dropbear is built with password
-authentication disabled (guest root login is key-only).
+tools fail with exact command/package prerequisites. Non-amd64 guest rootfs
+helpers are cross-built; `crypt()` is probed with the selected compiler and,
+when absent from the cross sysroot, static dropbear is built with password
+authentication disabled (guest root login is key-only). Cross toolchain and
+QEMU/firmware prerequisites are checked per architecture before work starts and
+report exact Debian/Ubuntu package names; the harness never installs them.
 
 | Purpose | Required tools | Notes |
 |---|---|---|
@@ -134,8 +143,20 @@ authentication disabled (guest root login is key-only).
 | Fedora/AlmaLinux/RockyLinux/RHEL fetch | `python3`, `rpm`, `rpm2cpio`, `cpio`, `zstd`, `xz`, `gzip` | Fedora primary metadata is `.xml.zst`; host `zstd` is required and reported if missing |
 | Module builds (amd64) | `gcc`, `make`, `patch`, `flex`, `bison`, `bc`, `objcopy` | Packaged distro kbuild tools may need a newer `libc6`/`glibc`; the harness downloads it per distro into `cache/tool-libs/` |
 | Module builds (arm64) | `aarch64-linux-gnu-gcc`, `aarch64-linux-gnu-as`, `-ld`, `-ar`, `-objcopy`, `-objdump`, `-nm`, `-strip`, `-readelf` | Installed on the verification host: `gcc-aarch64-linux-gnu` 4:12.2.0-3, `gcc-12-aarch64-linux-gnu` 12.2.0-14cross1, `binutils-aarch64-linux-gnu` 2.40-2, `libc6-dev-arm64-cross` 2.36-8cross1, `libgcc-12-dev-arm64-cross` 12.2.0-14cross1, `linux-libc-dev-arm64-cross` 6.1.4-1cross1. The cross sysroot lacks `libcrypt`; static guest dropbear is then built key-only (see rootfs notes) |
+| Module builds (riscv64) | `riscv64-linux-gnu-{gcc,as,ld,ar,objcopy,objdump,nm,strip,readelf}` | Debian packages: `gcc-riscv64-linux-gnu`, `binutils-riscv64-linux-gnu`, `libc6-dev-riscv64-cross`, `linux-libc-dev-riscv64-cross`; versioned hints `gcc-<major>-riscv64-linux-gnu`, `libgcc-<major>-dev-riscv64-cross`. Cross sysroot lacks `libcrypt`; guest dropbear is key-only. |
+| Module builds (ppc64le) | `powerpc64le-linux-gnu-{gcc,as,ld,ar,objcopy,objdump,nm,strip,readelf}` | Debian packages: `gcc-powerpc64le-linux-gnu`, `binutils-powerpc64le-linux-gnu`, `libc6-dev-ppc64el-cross`, `linux-libc-dev-ppc64el-cross`; versioned hints `gcc-<major>-powerpc64le-linux-gnu`, `libgcc-<major>-dev-ppc64el-cross`. Kernel modules need ppc64le TOC/ABI handling; host tools are rebuilt on x86_64. |
+| Module builds (s390x) | `s390x-linux-gnu-{gcc,as,ld,ar,objcopy,objdump,nm,strip,readelf}` | Debian packages: `gcc-s390x-linux-gnu`, `binutils-s390x-linux-gnu`, `libc6-dev-s390x-cross`, `linux-libc-dev-s390x-cross`; versioned hints `gcc-<major>-s390x-linux-gnu`, `libgcc-<major>-dev-s390x-cross`. Big-endian target; kbuild `elfconfig.h` is refreshed for the little-endian host. |
+| Module builds (armhf) | `arm-linux-gnueabihf-{gcc,as,ld,ar,objcopy,objdump,nm,strip,readelf}` | Debian packages: `gcc-arm-linux-gnueabihf`, `binutils-arm-linux-gnueabihf`, `libc6-dev-armhf-cross`, `linux-libc-dev-armhf-cross`; versioned hints `gcc-<major>-arm-linux-gnueabihf`, `libgcc-<major>-dev-armhf-cross`. 32-bit ELF/EABI5 target. |
+| Module builds (i386) | `i686-linux-gnu-{gcc,as,ld,ar,objcopy,objdump,nm,strip,readelf}` | Debian packages: `gcc-i686-linux-gnu`, `binutils-i686-linux-gnu`, `libc6-dev-i386-cross`, `linux-libc-dev-i386-cross`; versioned hints `gcc-<major>-i686-linux-gnu`, `libgcc-<major>-dev-i386-cross`. 32-bit x86 target. |
+| Host kbuild helper rebuilds (all cross arches) | host `gcc` plus `libdw-dev`/`libelf`/`zlib1g-dev` development files for `gendwarfksyms` | Wrong-arch packaged host tools (`fixdep`, `modpost`, `genksyms`, `kallsyms`, `unifdef`, `conf`, `mk_elfconfig`, `recordmcount`, `gendwarfksyms`) are rebuilt from shipped sources with the host compiler; `elfconfig.h` is regenerated for host class/endianness. Missing sources report the distro kbuild package gap. |
 | Guest boot (amd64) | `qemu-system-x86_64` | `-accel kvm -cpu host`, `ttyS0` |
 | Guest boot (arm64) | `qemu-system-aarch64` | Installed on the verification host via Debian 12 `qemu-system-arm` 1:7.2+dfsg-7+deb12u18+b3 (`qemu-system-aarch64` QEMU 7.2.22), plus `qemu-efi-aarch64` 2022.11-6+deb12u2 / `qemu-efi-arm`; `-machine virt`, `-cpu max`, TCG on x86_64 hosts, `ttyAMA0` |
+| Guest boot (riscv64) | `qemu-system-riscv64` + OpenSBI firmware | Debian package `qemu-system-misc`; firmware from `opensbi` (`/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin`, `/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin`). `-machine virt -accel tcg -cpu rv64 -bios <OpenSBI>`, `ttyS0` (PE/ELF/raw Image; no `-cpu max` on QEMU 7.2). |
+| Guest boot (ppc64le) | `qemu-system-ppc64` | Debian package `qemu-system-ppc`; `-machine pseries -accel tcg -cpu power9`, `hvc0`. POWER9 is required by RHEL-family 9/10 ppc64le kernels (POWER8 fails early); verified also for Debian/Ubuntu 6.x kernels. |
+| Guest boot (s390x) | `qemu-system-s390x` | Debian package `qemu-system-misc`; `-machine s390-ccw-virtio -accel tcg -cpu qemu`, `ttyS0`, `virtio-net-ccw` and `virtio-9p-ccw` (CCW, not PCI). |
+| Guest boot (armhf) | `qemu-system-arm` | Debian package `qemu-system-arm`; `-machine virt -accel tcg -cpu cortex-a15`, `ttyAMA0`; boots 32-bit ARM zImage/Image/ELF. |
+| Guest boot (i386) | `qemu-system-i386` | Debian package `qemu-system-x86`; uses `-accel kvm -cpu host` on an amd64 host with `/dev/kvm`, otherwise TCG `-cpu qemu32`; `ttyS0`, bzImage. |
+| Cross guest rootfs helpers (all non-amd64) | Debian `busybox-static` + selected cross compiler for static dropbear | Busybox is fetched from Debian metadata for the target arch (`bookworm`/`trixie` indexes verified); dropbear is cross-built static with key-only auth when `crypt()` is unavailable; caches live under `cache/<arch>/`; QGA only exists for amd64. |
 | Optional userland export (amd64 only) | Example (OpenZFS recipe): `gcc`, `make`, `autoconf`, `automake`, `libtool` (`libtoolize`), `uuid-dev`, `zlib1g-dev`, `libblkid-dev`, `libudev-dev`, `libssl-dev`, `libtirpc-dev`, `libaio-dev`, `libelf-dev`, `ssh-keygen` | Recipe-declared `requires` entries are checked preflight and report exact missing package names; the harness never installs packages and does not substitute distro-provided userland binaries |
 | GPG verification (best effort) | `gpg`, `gpgv`, distro keyring/key | Checksums are mandatory; GPG is recorded truthfully as verified/unverified/unavailable and never blocks default fetch |
 
@@ -167,12 +188,12 @@ of silently excluding packages.
 
 | Distro | Releases | Streams | Canonical arches | Discovery / repositories | Kernel packages and flavors | Notes |
 |---|---|---|---|---|---|---|
-| Debian | `trixie`, `trixie-backports`, `forky`, `sid`, `experimental`, `bookworm`, `bullseye` (archive); `bookworm-backports`/`bullseye-backports` usable via `--suite` | `default` (release suites), `backports` (`*-backports`) | `amd64`, `arm64` | `https://deb.debian.org/debian` and `https://archive.debian.org/debian`; `dists/<suite>/main/binary-<arch>/Packages.xz`; `InRelease`/`Release` | Old style `linux-image-<ver>[-cloud|-rt][-arch][-16k][-unsigned]` or split `linux-binary-*`/`linux-binary-unsigned-*`/`linux-base-*`/`linux-modules-*` plus headers arch/common (`linux-headers-*-common`, `linux-headers-*-common-rt`), `linux-kbuild-*`, `linux-compiler-*` | Flavors: `generic`, `cloud`, `rt`, `unsigned`, `cloud-unsigned`, `rt-unsigned`, arm64 `16k`/`16k-unsigned`; alias `dbg` -> `debug` (debuginfo-only, explicit error). Old and split packaging both resolved from metadata; `-dbg` packages are never listed as bootable |
-| Ubuntu | Non-EOL series from Launchpad (`Active Development`, `Current Stable Release`, `Supported`); numeric (`24.04`) or codename (`noble`) accepted; `--release` override | `ga`, `hwe`, `backports` (only when published) | `amd64`, `arm64` | amd64: `https://archive.ubuntu.com/ubuntu`; arm64: `https://ports.ubuntu.com/ubuntu-ports`; pockets `<series>`, `-updates`, `-security`, `-backports` | Per-flavor meta `linux-image-generic`/`-lowlatency`/`-realtime`/`-virtual`/`-kvm`/`-edge`/`-aws`/`-azure`/`-gcp`/`-oem`/`-gke`/`-ibm`/`-oracle`/`-nvidia`/`-intel-iotg`/`-generic-64k`/... resolved to concrete `linux-image-<rel>-<flavor>` or `linux-image-unsigned-<rel>-<flavor>`; headers arch/common (`linux-headers-*`, vendor `linux-<flavor>-headers-*`/`linux-<vendor>-<ver>-headers-*`), `linux-modules-*`, `linux-modules-extra-*` metadata, `linux-base` | Flavors include `generic`, `lowlatency`, `realtime` (alias `rt`), `unsigned`, `virtual` (alias `cloud`), `kvm`, `edge`, `aws`, `azure`, `gcp`, `oem`, `gke`, `ibm`, `oracle`, `nvidia`, `intel-iotg` (alias `intel`) and `*‑64k` variants (`64k` alias -> `generic-64k`), plus `azure-fde`, `azure-nvidia`, `gkeop`, `vmware`, `raspi`, etc. `realtime` is published only in newer series (verified 26.10; absent in 24.04/22.04/20.04); exact-series HWE required; backports currently publish no kernel packages and report `unpublished`; SHA512-only metadata accepted for development series; `trusty` uses `Release` + `Packages.gz` |
-| Fedora | Currently supported numeric releases from Bodhi (verified F44/F45), fallback directory listing; `--release` override | `default` (GA + updates) | `amd64`, `arm64` (repo `x86_64`/`aarch64`) | `https://dl.fedoraproject.org/pub/fedora/linux/releases/<rel>/Everything/<repo_arch>/os` and `.../updates/<rel>/Everything/<repo_arch>` (no `/os`); repomd -> primary `.xml.zst`/`.gz`/`.xz` | `generic`: `kernel-core`, `kernel-devel`, `kernel-devel-matched`, `kernel-headers`, module packages `kernel-modules-core`/`kernel-modules`/`kernel-modules-extra`; `debug`: `kernel-debug-core`, `kernel-debug-devel`, `kernel-debug-devel-matched`, `kernel-debug-modules-*` plus `kernel-headers`; `rt`: `kernel-rt-*` when published; `uki-virt`: explicit unsupported (no direct vmlinuz path) | `kernel-debuginfo*` is never mapped as bootable; generic headers/devel and modules selected per exact family EVR; `kernel-headers` may be independently versioned; `updates-testing`, rawhide, EPEL and non-x86_64/aarch64 arches excluded; arm64 ships DTBs |
-| AlmaLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream; separate RT repo auto-fetched when present) | `amd64`, `arm64` | `https://repo.almalinux.org/almalinux/<major>/{BaseOS,AppStream,RT}/<repo_arch>/os` (RT repo optional; 404 ignored) | `generic`: `kernel-core`, `kernel-devel`, `kernel-devel-matched` when present, `kernel-headers`, module packages metadata-only; `debug`: `kernel-debug-core`/`kernel-debug-devel*`/`kernel-debug-modules-*` plus `kernel-headers`; `rt`: `kernel-rt-core`, `kernel-rt-devel`, `kernel-rt-modules-core`/`modules`/`modules-extra` (major 8 keeps modules in core) plus `kernel-headers`; `uki-virt`: explicit unsupported | RT lives in the separate `<major>/RT/<repo_arch>/os` repository, fetched automatically for AlmaLinux/RockyLinux when published; headers EVR strict for generic, independent `kernel-headers` allowed for RT/debug; major 8: modules inside `kernel-core`; repomd signatures verified live with downloaded repo keys |
-| RockyLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream; separate RT repo auto-fetched when present) | `amd64`, `arm64` | `https://dl.rockylinux.org/pub/rocky/<major>/{BaseOS,AppStream,RT}/<repo_arch>/os` (RT repo optional) | Same RPM family/flavors and per-major variants as AlmaLinux | RT repo verified for Rocky 8 amd64 and Rocky 9/10 amd64+arm64; Rocky 8 arm64 has no RT repo; repomd signatures verified live |
-| RHEL proper | Explicit major (e.g. `9`) | `default` | `amd64`, `arm64` | Only via `RHEL_REPO_URL` or `RHEL_REPOS`; `file://` allowed; optional HTTP Basic auth | Same RPM family/flavors as AlmaLinux/RockyLinux (generic, debug, rt, uki-virt unsupported) | Subscription-gated without config; RT requires the configured repository URLs to include the RT repository; no live RHEL access used; validated with local `file://` repo fixtures |
+| Debian | `trixie`, `trixie-backports`, `forky`, `sid`, `experimental`, `bookworm`, `bullseye` (archive); `bookworm-backports`/`bullseye-backports` usable via `--suite` | `default` (release suites), `backports` (`*-backports`) | `amd64`, `arm64`, `riscv64`, `ppc64le`, `s390x`, `armhf`, `i386` (per release: `trixie`/`forky`/`sid` publish amd64, arm64, riscv64, ppc64le, s390x, armhf (no i386); `experimental` publishes amd64, arm64, ppc64le, s390x, armhf (no riscv64/i386); `bookworm`/`bullseye` publish amd64, arm64, ppc64le, s390x, armhf, i386 (no riscv64)) | `https://deb.debian.org/debian` and `https://archive.debian.org/debian`; `dists/<suite>/main/binary-<repo_arch>/Packages.xz` (`ppc64le` -> repo arch `ppc64el`, others same); `InRelease`/`Release` | Old style `linux-image-<ver>[-cloud|-rt][-<package_arch>][-16k][-unsigned]` or split `linux-binary-*`/`linux-binary-unsigned-*`/`linux-base-*`/`linux-modules-*` plus headers arch/common (`linux-headers-*-common`, `linux-headers-*-common-rt`), `linux-kbuild-*`, `linux-compiler-*`; package arches `powerpc64le`, `armmp`, `686`, and plain `riscv64`/`s390x` | Flavors: `generic`, `cloud`, `rt`, `unsigned`, `cloud-unsigned`, `rt-unsigned`; arm64 `16k`/`16k-unsigned`; ppc64le `64k`; armhf `lpae` (and `rt-armmp` as `rt`); i386 `pae`/`pae-unsigned`/`rt` (`rt-686-pae`); alias `dbg` -> `debug` (debuginfo-only, explicit error). Arch-specific flavor errors: `16k` arm64-only, `pae` i386-only, `lpae` armhf-only, `64k` ppc64le-only. Old and split packaging both resolved from metadata; `-dbg` packages are never listed as bootable |
+| Ubuntu | Non-EOL series from Launchpad (`Active Development`, `Current Stable Release`, `Supported`); numeric (`24.04`) or codename (`noble`) accepted; `--release` override | `ga`, `hwe`, `backports` (only when published) | `amd64`, `arm64`, `riscv64`, `ppc64le`, `s390x`, `armhf` (`i386` is explicitly unsupported: Ubuntu publishes no i386 linux-image kernels) | amd64: `https://archive.ubuntu.com/ubuntu`; arm64/riscv64/ppc64le/s390x/armhf: `https://ports.ubuntu.com/ubuntu-ports` (`binary-<repo_arch>`, `ppc64le` -> `ppc64el`); pockets `<series>`, `-updates`, `-security`, `-backports` | Per-flavor meta `linux-image-generic`/`-lowlatency`/`-realtime`/`-virtual`/`-kvm`/`-edge`/`-aws`/`-azure`/`-gcp`/`-oem`/`-gke`/`-ibm`/`-oracle`/`-nvidia`/`-intel-iotg`/`-generic-64k`/... resolved to concrete `linux-image-<rel>-<flavor>` or `linux-image-unsigned-<rel>-<flavor>`; headers arch/common (`linux-headers-*`, vendor `linux-<flavor>-headers-*`/`linux-<vendor>-<ver>-headers-*`), `linux-modules-*`, `linux-modules-extra-*` metadata, `linux-base` | Flavors include `generic`, `lowlatency`, `realtime` (alias `rt`), `unsigned`, `virtual` (alias `cloud`), `kvm`, `edge`, `aws`, `azure`, `gcp`, `oem`, `gke`, `ibm`, `oracle`, `nvidia`, `intel-iotg` (alias `intel`) and `*‑64k` variants (`64k` alias -> `generic-64k`), plus `azure-fde`, `azure-nvidia`, `gkeop`, `vmware`, `raspi`, etc.; ports arches publish generic/virtual/edge and vendor variants (noble verified for riscv64/ppc64el/s390x/armhf). `realtime` is published only in newer series (verified 26.10; absent in 24.04/22.04/20.04); exact-series HWE required; backports currently publish no kernel packages and report `unpublished`; SHA512-only metadata accepted for development series; `trusty` uses `Release` + `Packages.gz` |
+| Fedora | Currently supported numeric releases from Bodhi (verified F44/F45), fallback directory listing; `--release` override | `default` (GA + updates) | `amd64`, `arm64` (repo `x86_64`/`aarch64`); `riscv64`, `ppc64le`, `s390x`, `armhf`, `i386` are explicitly unsupported (404/no repo) | `https://dl.fedoraproject.org/pub/fedora/linux/releases/<rel>/Everything/<repo_arch>/os` and `.../updates/<rel>/Everything/<repo_arch>` (no `/os`); repomd -> primary `.xml.zst`/`.gz`/`.xz` | `generic`: `kernel-core`, `kernel-devel`, `kernel-devel-matched`, `kernel-headers`, module packages `kernel-modules-core`/`kernel-modules`/`kernel-modules-extra`; `debug`: `kernel-debug-core`, `kernel-debug-devel`, `kernel-debug-devel-matched`, `kernel-debug-modules-*` plus `kernel-headers`; `rt`: `kernel-rt-*` when published; `uki-virt`: explicit unsupported (no direct vmlinuz path) | `kernel-debuginfo*` is never mapped as bootable; generic headers/devel and modules selected per exact family EVR; `kernel-headers` may be independently versioned; `updates-testing`, rawhide, EPEL and non-x86_64/aarch64 arches excluded; arm64 ships DTBs; explicit `--arch` returns `architecture '<arch>' is not supported for fedora; supported: amd64, arm64` |
+| AlmaLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream; separate RT repo auto-fetched when present) | `amd64`, `arm64`, `ppc64le`, `s390x`; `riscv64`, `armhf`, `i386` explicitly unsupported | `https://repo.almalinux.org/almalinux/<major>/{BaseOS,AppStream,RT}/<repo_arch>/os` (repo arch `ppc64le`/`s390x`; RT repo optional; 404 ignored) | `generic`: `kernel-core`, `kernel-devel`, `kernel-devel-matched` when present, `kernel-headers`, module packages metadata-only; `debug`: `kernel-debug-core`/`kernel-debug-devel*`/`kernel-debug-modules-*` plus `kernel-headers`; `rt`: `kernel-rt-core`, `kernel-rt-devel`, `kernel-rt-modules-core`/`modules`/`modules-extra` (major 8 keeps modules in core) plus `kernel-headers`; `uki-virt`: explicit unsupported | RT lives in the separate `<major>/RT/<repo_arch>/os` repository, fetched automatically for AlmaLinux/RockyLinux when published; headers EVR strict for generic, independent `kernel-headers` allowed for RT/debug; major 8: modules inside `kernel-core`; repomd signatures verified live with downloaded repo keys. Live probes: Alma 8/9/10 ppc64le/s390x publish generic/debug kernels; RT repository responds on ppc64le/s390x but has no `kernel-rt-core` for those arches (explicit error) |
+| RockyLinux | Majors `8`, `9`, `10` | `default` (BaseOS + AppStream; separate RT repo auto-fetched when present) | `amd64`, `arm64`, `ppc64le`, `s390x`; `riscv64`, `armhf`, `i386` explicitly unsupported (Rocky 10 also serves a riscv64 repository but it is intentionally not enabled in this phase) | `https://dl.rockylinux.org/pub/rocky/<major>/{BaseOS,AppStream,RT}/<repo_arch>/os` (RT repo optional) | Same RPM family/flavors and per-major variants as AlmaLinux | RT repo verified for Rocky 8 amd64 and Rocky 9/10 amd64+arm64; Rocky 8 arm64 has no RT repo; Rocky 9/10 ppc64le and s390x publish generic/debug kernels (RT repo has no `kernel-rt-core` for ppc64le/s390x; explicit missing-package error); Rocky 8 ppc64le/s390x repositories are missing (explicit error) |
+| RHEL proper | Explicit major (e.g. `9`) | `default` | `amd64`, `arm64`, `ppc64le`, `s390x`; `riscv64`, `armhf`, `i386` explicitly unsupported | Only via `RHEL_REPO_URL` or `RHEL_REPOS`; `file://` allowed; optional HTTP Basic auth; repo arch `ppc64le`/`s390x`; base URL tokens `{major}`, `{repo}`/`{repo_kind}`, `{arch}`/`{repo_arch}` | Same RPM family/flavors as AlmaLinux/RockyLinux (generic, debug, rt, uki-virt unsupported) | Subscription-gated without config; RT requires the configured repository URLs to include the RT repository; no live RHEL access used; configured repo/arch mapping validated with local `file://` fixtures and unit tests |
 
 ### Kernel flavors and verified matrix
 
@@ -207,15 +228,53 @@ fetch/build/boot results):
 | RockyLinux | 9, 10 (`default`, separate RT repo) | amd64, arm64 | `generic`, `debug`, `rt` | `uki-virt` unsupported |
 | RHEL proper | Configured major | amd64, arm64 | `generic`, `debug`, and `rt` if the configured RHEL repository URLs include RT packages | Subscription-gated without configuration; `uki-virt` unsupported; RT requires configuring the RT repository URL |
 
+### Architecture support matrix (Phase E)
+
+Canonical architectures are `amd64`, `arm64`, `riscv64`, `ppc64le`, `s390x`,
+`armhf` and `i386`. Input aliases (`x86_64`, `aarch64`, `riscv`/`rv64`,
+`ppc64el`/`powerpc64le`, `arm32`/`armv7l`, `x86`/`i686`, `ia32`) normalize to
+the canonical name; each adapter accepts only architectures published by that
+distro/release. The matrix below records Phase E live verification on
+2026-12-27 (temporary data directories; real `data/` unchanged). "Built" means
+the generic `example-kbuild` module cross-built against extracted Ubuntu or
+RHEL-family headers; Debian non-amd64 module builds are blocked by the
+documented prebuilt-only `linux-kbuild-*` source gap (boot still verified).
+
+| Distro | Release / stream | Arch | Support / verified kernels | Live verification | Unsupported / notes |
+|---|---|---|---|---|---|
+| Debian | `trixie` (`default` + `backports`) | `riscv64` | Supported (`generic`; backports split `linux-binary-*` listed) | `list`/`fetch` `debian-trixie-default-generic-riscv64-6.12.117+deb13`; QEMU `run --cmd 'uname -m; uname -r'` -> `riscv64` / `6.12.117+deb13-riscv64`, rc=0 | Build blocked by Debian prebuilt-only kbuild tool source gap (exact error reported); trixie/forky/sid/experimental have no i386 kernels |
+| Debian | `trixie` (`default` + `backports`) | `ppc64le` | Supported (`generic`, `64k`; backports listed) | `list`/`fetch` `...generic-ppc64le-6.12.117+deb13`; boot with `-cpu power9` -> `ppc64le` / `6.12.117+deb13-powerpc64le`, rc=0 | Build blocked by Debian kbuild source gap; `bookworm`/`bullseye`/`experimental` have no riscv64 kernels |
+| Debian | `trixie` (`default` + `backports`) | `s390x` | Supported (`generic`; backports listed) | `list`/`fetch` `...generic-s390x-6.12.117+deb13`; boot -> `s390x` / `6.12.117+deb13-s390x`, rc=0 | Build blocked by Debian kbuild source gap (same package error) |
+| Debian | `trixie` (`default` + `backports`) | `armhf` | Supported (`generic`/`armmp`, `rt`/`rt-armmp`, `lpae`) | `list`/`fetch` RT `debian-trixie-default-rt-armhf-6.12.117+deb13-rt`; boot -> `armv7l` / `6.12.117+deb13-rt-armmp`, rc=0 | Build blocked by Debian kbuild source gap; `lpae` is armhf-only |
+| Debian | `bookworm` (and `bullseye`) | `i386` | Supported (`generic`/`686`, `pae`/`686-pae`, `rt`/`rt-686-pae`, `unsigned`/`pae-unsigned`) | `list`/`fetch` `debian-bookworm-default-generic-i386-6.1.0-50`; boot -> `i686` / `6.1.0-50-686`, SSH + 9p share verified | Build blocked by Debian kbuild source gap and no 32-bit host loader (`libc6:i386` absent); `trixie`/`forky`/`sid`/`experimental` i386 explicitly unsupported |
+| Ubuntu | `24.04` noble `ga` | `riscv64` | Supported (`generic`, `virtual`, `edge`; HWE list) | `list`/`fetch` `ubuntu-24.04-ga-generic-riscv64-7.0.0-43-generic`; generic + **OpenZFS** recipes cross-built (`spl.ko`/`zfs.ko`), booted with OpenSBI/`-cpu rv64`, modules Live, `run --cmd` `riscv64`/`7.0.0-43-generic`, SSH + 9p verified, OpenZFS payload `test --mode isolcpus --bind 0` -> `HB_RESULT PASS threads=12 expect=0-1 check=exact` | OpenZFS built after host `gendwarfksyms` rebuild (new host-tool source plan); QGA deferred |
+| Ubuntu | `24.04` noble `ga` | `ppc64le` | Supported (`generic`, `virtual`, `edge`) | Fetched `ubuntu-24.04-ga-generic-ppc64le-6.8.0-163-generic`; `example-kbuild` built, booted (`ppc64le`/`6.8.0-163-generic`), module Live; shell/SSH + 9p verified. OpenZFS build reached link then failed upstream GPL-only `cpu_feature_keys` (modpost) | Requires ppc64le `power9` CPU profile (POWER8 fails RHEL9+ kernels); GCC 12 patchable-entry module fix applied (`KCFLAGS=-fpatchable-function-entry=0`); QGA deferred |
+| Ubuntu | `24.04` noble `ga` | `s390x` | Supported (`generic`, `unsigned`, `virtual`, `edge`) | Fetched `ubuntu-24.04-ga-generic-s390x-6.8.0-163-generic`; `example-kbuild` built, booted, module Live; SSH + 9p verified; OpenZFS `spl.ko`/`zfs.ko` built/loaded, `test --mode none` PASS; `test --mode isolcpus` reported `HB_RESULT FAIL threads=12 masks=0-3` (kernel did not restrict masks) | `elfconfig.h` host/endian refresh needed for big-endian target modpost; CCW devices (`virtio-net-ccw`, `virtio-9p-ccw`); QGA deferred |
+| Ubuntu | `24.04` noble `ga` | `armhf` | Supported (`generic`, `virtual`, `edge`) | Fetched `ubuntu-24.04-ga-generic-armhf-6.8.0-163-generic`; `example-kbuild` built, booted (`armv7l`/`6.8.0-163-generic`), module Live; SSH + 9p verified. OpenZFS build failed upstream 32-bit `ZFSCTL_INO_SNAPDIR` overflow warning-as-error | `recordmcount` host-tool rebuild added; armhf zImage (`MZ` + zImage magic) detected before generic EFI PE; QGA deferred |
+| Ubuntu | any release | `i386` | Unsupported | Explicit `list --arch i386` -> `architecture 'i386' is not supported for ubuntu; supported: amd64, arm64, riscv64, ppc64le, s390x, armhf` | Ubuntu ports has no i386 linux-image kernels; no silent fallback |
+| Fedora | `44` | `riscv64`, `ppc64le`, `s390x`, `armhf`, `i386` | Unsupported | Each explicit `--arch` fails with `architecture '<arch>' is not supported for fedora; supported: amd64, arm64` | Only `x86_64`/`aarch64` repositories exist |
+| AlmaLinux | `9` | `ppc64le` | Supported (`generic`, `debug`) | `list`/`fetch` `almalinux-9-default-generic-ppc64le-5.14.0-741.38.1.el9_9.ppc64le`; `example-kbuild` built/booted with `power9`, module Live; SSH shell verified; 9p absent fallback warning | Needs `power9`; RT repo has no `kernel-rt-core` for ppc64le; Alma 10 ppc64le fetched and manually booted; `riscv64`/`armhf`/`i386` explicitly unsupported |
+| RockyLinux | `9` | `s390x` | Supported (`generic`, `debug`) | `list`/`fetch` `rocky-9-default-generic-s390x-5.14.0-741.38.1.el9_9.s390x`; `example-kbuild` built/booted, module Live; 9p modules absent (`CONFIG_NET_9P` not set) and fallback warning | RT repo has no `kernel-rt-core` for s390x; Rocky 8 ppc64le/s390x repos are missing (explicit error); Rocky 10 s390x/ppc64le list verified; `riscv64`/`armhf`/`i386` explicitly unsupported (Rocky 10 serves a riscv64 repo but it is not enabled) |
+| RHEL proper | configured major | `ppc64le`, `s390x` | Configured repository mapping supported | `_rhel_repos_for_major`/adapter fixtures verify BaseOS/AppStream `ppc64le`/`s390x` URL mapping and unsupported arch errors | No live RHEL credentials/subscription used; unconfigured RHEL error retained; `riscv64`/`armhf`/`i386` unsupported |
+
 Package-family notes:
 
 - **Debian:** old-style images `linux-image-<ver>-<arch>` and split images
   `linux-binary-<ver>-<arch>` follow the same flavor suffixes (`-cloud`,
-  `-rt`, `-16k`, `-unsigned`); headers are `<arch>` plus common
-  (`linux-headers-<ver>-common`, or `-common-rt` for RT); kbuild is selected by
-  base version (`linux-kbuild-<base>`), compiler packages by base version;
-  modules are metadata-only until boot closure needs them. `debug`/`dbg` maps
-  only to `-dbg` debug-symbol packages and reports debuginfo-only.
+  `-rt`, `-16k`, `-unsigned`, `-64k`, `-lpae`, `-pae`); headers are the
+  package arch plus common (`linux-headers-<ver>-common`, or `-common-rt` for
+  RT); kbuild is selected by base version (`linux-kbuild-<base>`), compiler
+  packages by base version; modules are metadata-only until boot closure needs
+  them. Repo arch is `ppc64el` for ppc64le; package arches are `powerpc64le`
+  (ppc64le, with `-64k` for 64k flavor), `armmp`/`rt-armmp` (armhf), `686`
+  (i386), and plain `riscv64`/`s390x`. Release availability is checked per
+  arch/release (`trixie`/`forky`/`sid` lack i386; `bookworm`/`bullseye`/
+  `experimental` lack riscv64; `experimental` lacks i386). Debian publishes
+  prebuilt target-arch kbuild tools without the kbuild tool sources, so
+  module cross-builds on amd64 for all non-amd64 arches report the exact
+  package gap (`linux-source-<version>`/same-arch kbuild or an arch host).
+  `debug`/`dbg` maps only to `-dbg` debug-symbol packages and reports
+  debuginfo-only.
 - **Ubuntu:** meta packages are resolved through dependency alternatives
   (`signed | unsigned`) and flavor meta chains; concrete headers/common headers
   are resolved dynamically, including vendor common headers such as
@@ -224,13 +283,22 @@ Package-family notes:
   `linux-image-unsigned-<rel>` package; `virtual`/`kvm` accept generic meta
   chains when distro-specific packages are absent; `edge` uses the HWE edge
   meta or concrete edge kernel; `oem` selects the newest `linux-image-oem-<major.minor>`
-  series meta; `realtime`/`rt` uses `linux-realtime-headers-*`.
+  series meta; `realtime`/`rt` uses `linux-realtime-headers-*`. Non-amd64/
+  arm64 ports arches (riscv64/ppc64le/s390x/armhf, repo arch `ppc64el` for
+  ppc64le) use `https://ports.ubuntu.com/ubuntu-ports`; `i386` fails with an
+  explicit supported-arch error because Ubuntu publishes no i386 kernel
+  images.
 - **Fedora / AlmaLinux / RockyLinux / RHEL:** RPM families are mapped per
   flavor (`kernel-core`/`kernel-debug-core`/`kernel-rt-core`) with matching
   devel/devel-matched/modules packages, `kernel-headers` as the shared headers
   package (newest fallback for debug/rt; exact EVR for generic), and exact
   EVR/release selection; debuginfo packages are never bootable. RPM module
   compression (`.ko.xz`/`.ko.zst`) is handled by the boot-module closure.
+  Fedora repo arches are `x86_64`/`aarch64` only; AlmaLinux/RockyLinux/RHEL
+  also map `ppc64le`/`s390x` (other canonical arches fail explicitly).
+  RHEL repository base URLs can include `{major}`, `{repo}`/`{repo_kind}`,
+  `{arch}`/`{repo_arch}` tokens; configured arch mapping covers
+  `amd64`/`arm64`/`ppc64le`/`s390x`.
 - **Separate RT repositories:** AlmaLinux/RockyLinux fetch
   `<root>/<major>/RT/<repo_arch>/os` as an optional repository; missing RT
   repos/architectures yield an explicit `missing kernel-rt-core` error.
@@ -239,7 +307,13 @@ Package-family notes:
 
 Explicitly **unsupported / out of scope**:
 
-- Architectures other than `amd64`/`arm64`.
+- Architectures not published by a source: Fedora arches other than
+  `amd64`/`arm64`; Ubuntu `i386`; Debian `trixie`/`forky`/`sid` `i386` and
+  `bookworm`/`bullseye`/`experimental` `riscv64`; AlmaLinux/RockyLinux
+  `riscv64`/`armhf`/`i386` (plus missing Rocky 8 ppc64le/s390x repositories);
+  RHEL outside `amd64`/`arm64`/`ppc64le`/`s390x` or without configured
+  repositories. Explicit `--arch` requests fail with the supported list;
+  default `list` skips unpublished arch rows with a warning.
 - Flavors that the distro does not publish or that are not direct-bootable:
   Debian debug-symbol `-dbg` as a kernel, Fedora/RHEL `uki-virt`, vendor
   flavors lacking headers/modules, and arbitrary unknown flavor names (all
@@ -248,9 +322,13 @@ Explicitly **unsupported / out of scope**:
 - Fedora `updates-testing`, rawhide, EPEL; RHEL without a configured
   repository; RHEL minor/EUS selection beyond what the configured repository
   exposes.
-- Distro-specific guest userland exports; arm64 OpenZFS userland export is
-  deferred (kernel acquisition/build/test and a minimal arm64 boot rootfs are
-  in scope).
+- Distro-specific guest userland exports; all non-amd64 guest userland
+  cross-exports are deferred (`userland` is amd64-host-only), while non-amd64
+  kernel acquisition/build/test and minimal boot rootfs are in scope.
+- QEMU guest-agent runtime on non-amd64 arches (deferred; reported
+  unavailable), and module package/9p availability where a distro kernel does
+  not publish them (for example RHEL-family 9 9p is absent; embedded `run
+  --cmd`, recipe `test`, and SSH `shell` still work).
 - Building/loading host modules and creating host pools; no sudo.
 
 ### Ubuntu details
@@ -335,8 +413,13 @@ and canonical kernel IDs are:
   `bluefield`, `xilinx-zynqmp`. Fedora/AlmaLinux/RockyLinux/RHEL: `generic`,
   `debug`, `rt`, `uki-virt` (explicitly unsupported for direct vmlinuz boot).
   Unknown names fail with the supported/alias list.
-- `arch`: `amd64` or `arm64` (input aliases `x86_64`/`x86-64`/`x64` and
-  `aarch64` are accepted).
+- `arch`: canonical `amd64`, `arm64`, `riscv64`, `ppc64le`, `s390x`,
+  `armhf` or `i386`; accepted aliases are `x86_64`/`x86-64`/`x64` -> amd64,
+  `aarch64` -> arm64, `riscv`/`rv64` -> riscv64, `ppc64el`/`powerpc64le` ->
+  ppc64le, `arm32`/`armv7l`/`armv7` -> armhf, `x86`/`i686`/`ia32` -> i386.
+  Distro repo/package arch mappings stay canonical in IDs (for example
+  `ppc64le` maps Debian/Ubuntu repo `ppc64el`, Debian package
+  `powerpc64le`, armhf package `armmp`, i386 package `686`).
 - `version_token`: Debian suffix including its flavor suffix for non-generic
   kernels (`6.12.117+deb13`, `6.12.117+deb13-rt`, `6.12.117+deb13-cloud`,
   `6.12.117+deb13-16k`); Ubuntu kernel release including flavor
@@ -366,6 +449,18 @@ almalinux-9-default-rt-amd64-5.14.0-741.38.1.el9_9.x86_64+rt
 almalinux-9-default-debug-amd64-5.14.0-741.38.1.el9_9.x86_64+debug
 rocky-8-default-generic-arm64-4.18.0-553.201.1.el8_10.aarch64
 rhel-9-default-generic-amd64-5.14.0-741.38.1.el9_9.x86_64
+debian-trixie-default-generic-riscv64-6.12.117+deb13
+debian-trixie-default-generic-ppc64le-6.12.117+deb13
+debian-trixie-default-64k-ppc64le-6.12.117+deb13-64k
+debian-trixie-default-generic-s390x-6.12.117+deb13
+debian-trixie-default-rt-armhf-6.12.117+deb13-rt
+debian-bookworm-default-generic-i386-6.1.0-50
+ubuntu-24.04-ga-generic-riscv64-7.0.0-43-generic
+ubuntu-24.04-ga-generic-ppc64le-6.8.0-163-generic
+ubuntu-24.04-ga-generic-s390x-6.8.0-163-generic
+ubuntu-24.04-ga-generic-armhf-6.8.0-163-generic
+almalinux-9-default-generic-ppc64le-5.14.0-741.38.1.el9_9.ppc64le
+rocky-9-default-generic-s390x-5.14.0-741.38.1.el9_9.s390x
 ```
 
 Legacy compatibility:
@@ -833,13 +928,19 @@ Build behavior and options:
   arch, and `.modinfo` `vermagic` kernel release when derivable; modules are
   staged and installed atomically so a failed rebuild preserves the previous
   `modules/` and manifest.
-- Arm64 builds require the `aarch64-linux-gnu-*` cross toolchain (exact missing
-  list and Debian/Ubuntu package names are reported before touching the kernel).
-  Cross builds use `ARCH=arm64`, `CROSS_COMPILE=aarch64-linux-gnu-`; target-arch
-  prebuilt kbuild tools are never executed and are rebuilt on the host when
-  sources exist, otherwise a precise package-gap error is reported (Debian
-  arm64 `linux-kbuild-*` ships prebuilt arm64-only tools without kbuild
-  sources, so Debian arm64 module cross-build reports this package gap).
+- Cross builds select the per-arch triplets/prefixes (`aarch64-linux-gnu-`,
+  `riscv64-linux-gnu-`, `powerpc64le-linux-gnu-`, `s390x-linux-gnu-`,
+  `arm-linux-gnueabihf-`, `i686-linux-gnu-`; exact missing command/package
+  lists are reported before touching the kernel). Target-arch prebuilt kbuild
+  tools are never executed; they are rebuilt on the host when sources exist
+  (including `recordmcount` and `gendwarfksyms` with host libdw/libelf/zlib),
+  and `scripts/mod/elfconfig.h` is refreshed for the host class/endianness.
+  When sources are absent, a precise package-gap error is reported: Debian
+  `linux-kbuild-*` ships prebuilt target-arch tools without kbuild sources, so
+  Debian non-amd64 module cross-builds (including arm64, riscv64, ppc64le,
+  s390x, armhf and i386) report this gap. Ubuntu/RHEL-family headers ship the
+  sources and build modules after host-tool rebuilds (with the ppc64le GCC 12
+  patchable-entry workaround described below).
 - `sanitize_cc_flags()` also clears the dependent
   `CONFIG_CC_HAS_SANE_FUNCTION_ALIGNMENT` when it clears
   `CONFIG_CC_HAS_MIN_FUNCTION_ALIGNMENT` for a non-Clang compiler lacking
@@ -979,7 +1080,8 @@ bind choices, defaults and kernel-config requirements are declared by the
 recipe's `test` section (OpenZFS declares `--mode isolcpus|nohz_full|none` and
 `--bind 0|1`). `run`/`shell` add `--userland`/`--share`; `run` requires `--cmd`;
 `shell` adds `--detach` and `--ssh-port`. Per-arch timeout defaults: amd64
-test/run/shell 60/120/60 s; arm64 TCG 300/480/300 s.
+test/run/shell 60/120/60 s; i386 180/300/180 s; arm64/riscv64/ppc64le/s390x/
+armhf TCG 300/480/300 s; `--timeout` overrides for slow TCG hosts.
 
 `test` requires a recipe with a `test` section (currently `kind: "payload"`). It
 builds a gzipped newc initramfs containing the base rootfs, the static
@@ -1021,16 +1123,19 @@ Guest base rootfs (per arch) contains:
 
 - static busybox `init` as PID 1 reading `/etc/inittab` and `/etc/init.d/rcS`,
   with busybox applets, `/etc/passwd`, `group`, `shells`, `profile`, and cpio
-  device nodes (`/dev/console`, `/dev/null`, `/dev/ptmx`, plus `/dev/ttyS0` on
-  amd64 or `/dev/ttyAMA0` on arm64);
+  device nodes (`/dev/console`, `/dev/null`, `/dev/ptmx`, plus the arch tty:
+  `/dev/ttyS0` on amd64/riscv64/s390x/i386, `/dev/ttyAMA0` on arm64/armhf,
+  `/dev/hvc0` on ppc64le; rootfs profile-driven for all canonical arches);
 - static dropbear (built from upstream tarball with `--enable-static
   --disable-zlib`; host keys generated per boot with `-R`, key-only root login
-  via `/root/.ssh/authorized_keys`). When the compiler cannot link `crypt()`
-  (the installed arm64 cross sysroot lacks `libcrypt`), `localoptions.h` sets
-  `DROPBEAR_SVR_PASSWORD_AUTH 0`, and arm64 rcS omits the password-only
-  `-s -g` dropbear options; amd64 rcS/rootfs behavior is unchanged),
+  via `/root/.ssh/authorized_keys`). When the selected cross compiler cannot
+  link `crypt()`, `localoptions.h` sets `DROPBEAR_SVR_PASSWORD_AUTH 0`, and the
+  non-amd64 rcS omits the password-only `-s -g` dropbear options; amd64
+  rcS/rootfs behavior is unchanged. Non-amd64 helpers live under
+  `cache/<arch>/` (`busybox/`, `dropbear/`, `rootfs/`, stamps);
 - qemu-guest-agent extracted from Debian `qemu-guest-agent` with its `ldd`
-  closure (amd64 only; arm64 QGA is deferred and reported unavailable);
+  closure (amd64 only; all non-amd64 QGA runtimes are deferred and reported
+  unavailable);
 - `/init` -> busybox; `/mnt/host` mountpoint; `/test/run.sh` (executes
 `/test/payload`); generic `/test/load-modules.sh`; recipe-specific `guest_dirs`
 (OpenZFS declares `/etc/zfs` and `/var/run/zfs`); `/test/payload` and
@@ -1062,25 +1167,38 @@ QEMU/networking details:
 - amd64: `qemu-system-x86_64 -accel kvm -cpu host`, console `ttyS0`.
 - arm64: `qemu-system-aarch64 -machine virt -accel tcg` (KVM only on an arm64
   host with `/dev/kvm`) `-cpu max`, console `ttyAMA0`.
+- riscv64: `qemu-system-riscv64 -machine virt -accel tcg -cpu rv64 -bios
+  <OpenSBI>`, console `ttyS0`; preflight checks the QEMU binary
+  (`qemu-system-misc`) and OpenSBI firmware (`opensbi`).
+- ppc64le: `qemu-system-ppc64 -machine pseries -accel tcg -cpu power9`,
+  console `hvc0`; `power9` is required by RHEL-family 9/10 ppc64le kernels.
+- s390x: `qemu-system-s390x -machine s390-ccw-virtio -accel tcg -cpu qemu`,
+  console `ttyS0`; CCW virtio devices.
+- armhf: `qemu-system-arm -machine virt -accel tcg -cpu cortex-a15`, console
+  `ttyAMA0`.
+- i386: `qemu-system-i386`; uses `-accel kvm -cpu host` on an amd64 host with
+  `/dev/kvm`, otherwise `-accel tcg -cpu qemu32`; console `ttyS0`.
 - Networking: `-netdev user,id=n0,restrict=on[,hostfwd=tcp:127.0.0.1:PORT-:22]`
-  with `virtio-net-pci`; fixed slirp guest IP `10.0.2.15/24`, gateway
-  `10.0.2.2`, `net.ifnames=0`; rcS also discovers the first non-loopback
-  interface dynamically.
+  with `virtio-net-pci` (s390x: `virtio-net-ccw`); fixed slirp guest IP
+  `10.0.2.15/24`, gateway `10.0.2.2`, `net.ifnames=0`; rcS also discovers the
+  first non-loopback interface dynamically.
 - 9p: `-virtfs local,path=SHARE,mount_tag=host,security_model=none,id=hostshare`
-  mounted at `/mnt/host` in `shell`/`cmd` modes. Default share is
+  on PCI arches (s390x: `-fsdev local,...` + `virtio-9p-ccw`) mounted at
+  `/mnt/host` in `shell`/`cmd` modes. Default share is
   `userland/<label>/root` (legacy recipes) or
   `userland/<recipe>/<label>/root` (other recipes) if present, else
   `<data-dir>/share`; override with `--share DIR` or `--userland LABEL`. When guest modules lack `9p` modules,
-  the `-virtfs` device is omitted, a warning explains the limitation, and
-  `run`/`test`/SSH `shell` continue to work.
+  the share device is omitted, a warning explains the limitation, and
+  `run`/`test`/SSH `shell` continue to work (verified on Alma/Rocky ppc64le/
+  s390x where kernel packages omit 9p).
 - Guest agent: `virtio-serial-pci` + `virtserialport,name=org.qemu.guest_agent.0`
   backed by a host Unix socket. rcS maps devtmpfs `/dev/vportXpY` to
   `/dev/virtio-ports/org.qemu.guest_agent.0` and starts `qemu-ga`. The Python
   `qga` command speaks QMP `guest-exec`/`guest-exec-status` and
   `guest-file-open/read/write/close` over that socket. Detached state lives in
   `run/<kernel>.json`; `stop` sends QMP `quit`, escalates to SIGTERM/SIGKILL if
-  needed, and removes sockets/state. On arm64, `qga` reports an explicit
-  unavailable error when state records `qga_available: false`.
+  needed, and removes sockets/state. On non-amd64 arches, `qga` reports an
+  explicit unavailable error when state records `qga_available: false`.
 
 ### Per-kernel guest modules
 
@@ -1168,16 +1286,17 @@ module loader (`/test/load-modules.sh` reading `/test/modules.conf`), which
 loads `spl.ko` and then `zfs.ko` in recipe order with the declared parameters
 before the command runs; no manual `insmod` is needed (repeating it would report
 `File exists`). Sharing
-an amd64 export with an arm64 guest is rejected with a clear diagnostic (arm64
-userland export is deferred); an explicit `--share <dir>` can still be passed.
+an amd64 export with a non-amd64 guest is rejected with a clear diagnostic
+(all non-amd64 userland cross-exports are deferred); an explicit `--share
+<dir>` can still be passed.
 
 ## Cache, refresh, replacement, prune and locking semantics
 
 - **TTL:** normalized indexes and metadata/discovery caches have a 24-hour TTL.
   Fresh caches avoid network access for `list`/`fetch`; expired caches refetch.
   Existing legacy Debian `cache/index/<suite>.json` is read for fresh amd64
-  compatibility and rewritten on legacy refresh; arm64 and other distros use
-  `cache/index/<distro>/<release>/<arch>/<stream>.json`. Corrupt normalized
+  compatibility and rewritten on legacy refresh; non-amd64 arches and other
+  distros use `cache/index/<distro>/<release>/<arch>/<stream>.json`. Corrupt normalized
   indexes are ignored with a warning and rebuilt.
 - **`--refresh`:** bypasses TTL and forces metadata/index fetch for all sources;
   per-invocation refresh memoization prevents duplicate fetches within one CLI
@@ -1316,21 +1435,50 @@ include:
   `cache/tool-libs/<distro>-<arch>-<libc-name>-<version>` and invoked through
   the arch loader/library path. Only host-arch tools needing a newer libc are
   wrapped; wrong-arch tools are not executed.
-- `objtool` handling is arch-aware (`SRCARCH` x86/arm64); wrong-arch ELF or
-  glibc/execution failures disable `CONFIG_OBJTOOL` and
-  `CONFIG_STACK_VALIDATION` without executing the tool, and results are recorded.
+- `objtool` handling is arch-aware through `KBUILD_SRCARCH` (`amd64`/`i386` ->
+  x86, `arm64` -> arm64, `armhf` -> arm, `riscv64` -> riscv, `ppc64le` ->
+  powerpc, `s390x` -> s390); wrong-arch ELF or glibc/execution failures disable
+  `CONFIG_OBJTOOL` and `CONFIG_STACK_VALIDATION` without executing the tool,
+  and results are recorded.
   BTF handling respects `CONFIG_DEBUG_INFO_BTF_MODULES=y`; when host `pahole` is
   older, only the exact packaged `vmlinux` is hidden as `vmlinux.no-btf`
   (never `vmlinux.h`), and notes record the reason.
-- Cross-arm64 toolchain selection/preflight uses
-  `aarch64-linux-gnu-{gcc,as,ld,ar,objcopy,objdump,nm,strip,readelf}` and fails
-  with exact missing names and Debian/Ubuntu packages before touching the
-  kernel. `prepare_host_tools()` rebuilds required kbuild host tools from
-  available sources with host gcc (`fixdep`, `bin2c`, `conf`, `modpost`,
-  `mk_elfconfig`, `genksyms`, `kallsyms`, `unifdef`), records ignored
-  non-required target tools, and fails with tool/path/package-gap detail when
-  sources are unavailable (for example Debian arm64 prebuilt-only kbuild
-  packages).
+- Cross-toolchain selection/preflight uses the per-arch triplets and prefixes:
+  `aarch64-linux-gnu-` (arm64), `riscv64-linux-gnu-` (riscv64),
+  `powerpc64le-linux-gnu-` (ppc64le), `s390x-linux-gnu-` (s390x),
+  `arm-linux-gnueabihf-` (armhf), and `i686-linux-gnu-` (i386), mapping
+  `ARCH`/`CROSS_COMPILE` to kbuild `arm64`/`riscv`/`powerpc`/`s390`/`arm`/
+  `x86`. Missing commands fail before touching the kernel with exact command
+  names and Debian/Ubuntu package hints (`gcc-<arch>-linux-gnu`,
+  `binutils-<arch>-linux-gnu`, `libc6-dev-<arch>-cross`,
+  `linux-libc-dev-<arch>-cross`, plus versioned `gcc-<major>-...` and
+  `libgcc-<major>-dev-...-cross` hints). No package manager is invoked.
+- Cross builds pass toolchain/host overrides through `MAKEFLAGS` command-line
+  assignments (`CC`, `LD`, `AS`, `AR`, `OBJCOPY`, `OBJDUMP`, `NM`, `STRIP`,
+  `READELF`, host tool variables, `ARCH`, `CROSS_COMPILE`, and for ppc64le
+  `KCFLAGS=-fpatchable-function-entry=0`) rather than `-e`; this overrides
+  versioned compilers hardcoded in Ubuntu header Makefiles without changing
+  make's implicit-rule behavior. On ppc64le with GCC 12 the ftrace patchable
+  NOPs are emitted before the TOC setup prologue and break large-model module
+  entry; disabling patchable function entries keeps modules loadable (kernels
+  using recordmcount or other ftrace mechanisms are unaffected).
+- `prepare_host_tools()` rebuilds required kbuild host tools from shipped
+  sources with host `gcc` (`fixdep`, `bin2c`, `conf`, `modpost`,
+  `mk_elfconfig`, `genksyms`, `kallsyms`, `unifdef`, `recordmcount`, and
+  `gendwarfksyms` with `-ldw -lelf -lz`), records ignored non-required target
+  tools, and fails with tool/path/package-gap detail when sources are
+  unavailable (Debian `linux-kbuild-*` ships prebuilt target-arch tools without
+  kbuild sources, so all non-amd64 Debian cross-builds report the package gap).
+  `scripts/mod/elfconfig.h` is refreshed from the target `empty.o` and the
+  actual host ELF class/endianness before rebuilding `modpost` (required for
+  big-endian s390x and 32-bit armhf/i386 headers); target architecture and
+  host tool rebuilds are recorded in the build manifest.
+- Toolchain/image validation maps ELF machine/endianness to canonical arches:
+  `EM_X86_64` 62 -> amd64, `EM_AARCH64` 183 -> arm64, `EM_RISCV` 243 class64
+  little-endian -> riscv64, `EM_PPC64` 21 little-endian -> ppc64le (big-endian
+  rejected), `EM_S390` 22 big-endian -> s390x (little-endian rejected),
+  `EM_ARM` 40 little-endian EABI5 -> armhf (old EABI/big-endian rejected), and
+  `EM_386` 3 little-endian -> i386 (big-endian rejected).
 - The build manifest records normalized inputs, toolchain/toolchain env, kbuild
   env/defaults, cleared/updated config symbols, tool runtime/wrappers, host-tool
   rebuilds, BTF/objtool records, artifact hashes and timestamps.
@@ -1353,11 +1501,54 @@ QEMU profiles: amd64 uses `qemu-system-x86_64 -accel kvm -cpu host` with
 `ttyS0`; arm64 uses `qemu-system-aarch64 -machine virt -accel tcg` (KVM on an
 arm64 host with `/dev/kvm`) `-cpu max` with `ttyAMA0`. Missing
 `qemu-system-aarch64` fails preflight with package `qemu-system-arm` hint.
-Per-arch default timeouts are 60/120/60 s (amd64 test/run/shell) and 300/480/300 s
-(arm64 TCG). Rootfs/rcS library paths, device nodes and console selection are
-arch-aware (`x86_64-linux-gnu`/`lib64/ld-linux-x86-64.so.2`/`ttyS0` vs
-`aarch64-linux-gnu`/`lib/ld-linux-aarch64.so.1`/`ttyAMA0`); arm64 rootfs
-helpers live under `cache/arm64/` and omit QGA.
+Per-arch default timeouts are 60/120/60 s (amd64 test/run/shell), 180/300/180 s
+(i386), and 300/480/300 s (arm64/riscv64/ppc64le/s390x/armhf TCG), with
+`--timeout` overriding. Rootfs/rcS library paths, device nodes and console
+selection are arch-aware; rootfs helpers live under `cache/<arch>/`
+(`cache/arm64/`, `cache/riscv64/`, `cache/ppc64le/`, `cache/s390x/`,
+`cache/armhf/`, `cache/i386/`) and omit QGA.
+
+### Additional architecture profiles (riscv64, ppc64le, s390x, armhf, i386)
+
+Image profiles (`ARCH_IMAGE_PROFILES`) and boot behavior:
+
+| Arch | Allowed direct boot formats | QEMU profile | Rootfs console/tty | Notes |
+|---|---|---|---|---|
+| amd64 | direct original `vmlinuz` | `qemu-system-x86_64 -accel kvm -cpu host` | `ttyS0` | Unchanged behavior |
+| arm64 | existing normalize path | `qemu-system-aarch64 -machine virt -accel tcg -cpu max` | `ttyAMA0` | Existing zboot/compressed/image normalization preserved |
+| riscv64 | `pe-riscv64`, `elf-riscv64`, `riscv-image` | `qemu-system-riscv64 -machine virt -accel tcg -cpu rv64 -bios <OpenSBI>` | `ttyS0` | Preflight checks `qemu-system-riscv64` (`qemu-system-misc` hint) and OpenSBI firmware paths (package `opensbi`); QEMU 7.2 has no `-cpu max` |
+| ppc64le | `elf-ppc64le` | `qemu-system-ppc64 -machine pseries -accel tcg -cpu power9` | `hvc0` | `power9` required for RHEL-family 9/10 kernels; POWER8 failed Alma 9 early with Program Exception; Debian/Ubuntu 6.x also boot with `power9` |
+| s390x | `s390-image`, `elf-s390x` | `qemu-system-s390x -machine s390-ccw-virtio -accel tcg -cpu qemu` | `ttyS0` | CCW profile: `virtio-net-ccw`, `-fsdev`/`virtio-9p-ccw`; no QGA |
+| armhf | `arm-zImage`, `arm-image`, `elf-armhf` | `qemu-system-arm -machine virt -accel tcg -cpu cortex-a15` | `ttyAMA0` | armhf Ubuntu/Debian `vmlinuz` starts with `MZ` but has zImage magic at `0x24`; detector checks zImage magic before generic EFI PE |
+| i386 | `bzImage`, `elf-i386` | `qemu-system-i386 -accel kvm -cpu host` when host is amd64 with `/dev/kvm`, else `-accel tcg -cpu qemu32` | `ttyS0` | Boots Debian bookworm bzImage; KVM/TCG selected from host capability |
+
+All non-amd64 images record `cache/boot-images/<safe>.json` metadata (source/
+output hashes, detected format, normalization steps, normalized flag); outer
+gzip/xz/zstd/bzip2 containers are decompressed for the direct profiles, while
+raw/ELF/PE/zImage/bzImage payloads are passed to QEMU unchanged. `arm-zImage`
+detection precedes the `MZ`/EFI branches so real armhf Ubuntu/Debian kernels
+are not misclassified as `efi-pe`. Existing amd64 `vmlinuz` handling and arm64
+normalization behavior/metadata remain unchanged.
+
+Non-amd64 base rootfs cache paths and device/console profile fields are
+profile-driven (`triplet`, `lib_dirs`, `loader_name`, `loader_dir`,
+`cache_subdir`, `console`, `tty_device`) for all seven canonical arches.
+Busybox comes from Debian `busybox-static` selected for the guest arch; static
+dropbear is cross-built per arch with key-only authentication when `crypt()` is
+unavailable. QEMU guest-agent runtime and `qga` remain amd64-only (deferred and
+explicitly reported unavailable on all other arches). `clean images --arch
+<arch>` targets the matching per-arch cache directory (`cache/<arch>/...`);
+shared `cache/boot-images` metadata and `cache/tool-libs` are treated as shared
+derived caches (boot-images is removed when cleaning any non-amd64 arch or with
+no arch filter, matching arm64 behavior).
+
+Additional live-verification limitations: Ubuntu noble s390x OpenZFS `test
+--mode isolcpus` reported thread masks `0-3` (FAIL) even though
+`CONFIG_CPU_ISOLATION=y`; `--mode none` passed. OpenZFS ppc64le on Ubuntu 6.8
+fails upstream modpost on GPL-only `cpu_feature_keys`; OpenZFS armhf fails
+upstream on the 32-bit `ZFSCTL_INO_SNAPDIR` overflow. OpenZFS riscv64 (Ubuntu
+7.0) and s390x (Ubuntu 6.8) build/load successfully. Debian-all non-amd64
+module builds remain blocked by prebuilt-only kbuild tools; booting works.
 
 ## Validation summary and limitations
 
@@ -1392,7 +1583,8 @@ unchanged):
   expired index/non-removal/idempotence; lock timeout error and concurrent
   same-identity fetch serialization.
 - **Clean/pin/unpublished prune (Phase B fixture/temp tests):** 23 stdlib tests
-  (part of the current 49-test suite) run with
+  (part of the 49-test Phase D suite; 62 total after adding `test_arches.py`)
+  run with
   `python3 -B -m unittest discover -s tests -v` in temp data dirs:
   every `clean` scope dry-run/prompt/actual, filters/`--older-than`, custom and
   pinned behavior, `clean all` SSH-key/pin flag combinations, escaping-symlink
@@ -1497,14 +1689,80 @@ unchanged):
     `trixie`/`ubuntu`/`fedora`/`alma`/`rocky` amd64 list/fetch plus Debian and
     Fedora amd64 build/test regressions all passed in the same temp data dir.
 
+- **Additional architectures (Phase E, 2026-12-27, temp data dirs; real
+  `data/` unchanged):** default-list/alias/fixture tests plus live probes
+  across Debian trixie/bookworm/trixie-backports, Ubuntu noble ports, Fedora
+  44, AlmaLinux 8/9/10 and RockyLinux 9/10. Live fetch/build/boot results:
+  **riscv64** Debian trixie `debian-trixie-default-generic-riscv64-6.12.117+deb13`
+  fetched and booted (`riscv64`/`6.12.117+deb13-riscv64`, rc=0; module build
+  blocked by Debian kbuild source gap), Ubuntu noble
+  `ubuntu-24.04-ga-generic-riscv64-7.0.0-43-generic` fetched, OpenZFS
+  `spl.ko`/`zfs.ko` built with host `gendwarfksyms` rebuild, booted with
+  OpenSBI/`-cpu rv64`, modules loaded, SSH + 9p verified, and
+  `test --recipe openzfs --cpus 4 --mode isolcpus --bind 0` ->
+  `HB_RESULT PASS threads=12 bind=0 expect=0-1 check=exact`; **ppc64le**
+  Debian trixie generic fetched/booted (no module build due Debian kbuild gap),
+  Ubuntu noble generic `example-kbuild` built/booted/module loaded with SSH +
+  9p and ppc64le patchable-entry workaround, AlmaLinux 9 ppc64le
+  `almalinux-9-default-generic-ppc64le-5.14.0-741.38.1.el9_9.ppc64le`
+  built/booted with `-cpu power9` + `example-kbuild` Live + SSH shell, Alma 10
+  ppc64le fetched and manually booted, OpenZFS ppc64le reached link and failed
+  upstream modpost on GPL-only `cpu_feature_keys`; **s390x** Debian trixie
+  generic fetched/booted (no module build), Ubuntu noble generic built/booted
+  with `elfconfig.h` refresh, module Live, SSH + 9p verified, OpenZFS
+  `spl.ko`/`zfs.ko` built/loaded and `test --mode none` PASS (`isolcpus` test
+  reported masks `0-3`, documented), RockyLinux 9 s390x
+  `rocky-9-default-generic-s390x-5.14.0-741.38.1.el9_9.s390x` built/booted
+  with module Live and missing-9p fallback warning; **armhf** Debian trixie RT
+  `debian-trixie-default-rt-armhf-6.12.117+deb13-rt` fetched/booted
+  (`armv7l`/`6.12.117+deb13-rt-armmp`, no module build due Debian kbuild gap),
+  Ubuntu noble generic built (adding `recordmcount` host-tool rebuild) and
+  booted with module Live + SSH/9p, OpenZFS armhf failed upstream 32-bit
+  `ZFSCTL_INO_SNAPDIR` overflow warning-as-error; **i386** Debian bookworm
+  `debian-bookworm-default-generic-i386-6.1.0-50` fetched/booted
+  (`i686`/`6.1.0-50-686`) with SSH/9p verified, module build blocked by Debian
+  kbuild source gap/no 32-bit host loader, Ubuntu i386 explicitly unsupported.
+  Explicit unsupported errors verified for Ubuntu i386, Fedora riscv64/
+  ppc64le/s390x/armhf/i386, Debian release/arch mismatches, Alma/Rocky
+  riscv64/armhf/i386, Rocky 8 ppc64le/s390x missing repos; Alma/Rocky ppc64le/
+  s390x list verified; host prerequisites (cross toolchains, QEMU packages,
+  OpenSBI) present and never installed by the harness. Full stdlib suite now
+  runs **62 tests** (`test_kernel_harness.py` 23, `test_recipes.py` 14,
+  `test_flavors.py` 12, new `test_arches.py` 13), all OK.
+
 Blocked/skipped and explicit limitations:
 
 - **Debian arm64 module cross-build** is blocked by Debian's prebuilt-only
   `linux-kbuild-*` arm64 package (no kbuild tool sources to rebuild host tools
-  on amd64; exact package-gap error). Debian arm64 acquisition, normalization,
-  boot-module closure and moduleless QEMU boot were validated (including the
-  16k flavor fetch); use full kernel source, matching host-arch kbuild tools,
-  or an arm64 host to build modules.
+  on amd64; exact package-gap error). The same Debian kbuild source gap blocks
+  module cross-builds for Debian riscv64/ppc64le/s390x/armhf/i386 on this
+  amd64 host (verified exact errors listing missing `kallsyms`, `unifdef`,
+  `fixdep`, `genksyms`, `recordmcount`, `kconfig/conf`, `modpost` sources);
+  acquisition, image format detection, moduleless QEMU boot and SSH/9p rootfs
+  were validated for these arches. Use full kernel source, matching host-arch
+  kbuild tools, or an arch host to build modules.
+- **New architecture host/QEMU constraints:** ppc64le uses `-cpu power9`
+  because RHEL-family 9/10 kernels fault on POWER8 in QEMU pseries; riscv64
+  requires OpenSBI firmware (`opensbi`) and uses `-cpu rv64` (QEMU 7.2 lacks
+  `-cpu max`); s390x requires CCW devices (`virtio-net-ccw`, `virtio-9p-ccw`)
+  and no QGA; armhf uses `cortex-a15`; i386 uses KVM on amd64 hosts with
+  `/dev/kvm`, otherwise TCG `qemu32`. Ubuntu s390x OpenZFS `test --mode
+  isolcpus` reported thread masks `0-3` (FAIL) while `--mode none` passed;
+  this reflects the tested kernel's isolation behavior, not a harness skip.
+- **OpenZFS on new architectures:** Ubuntu noble riscv64 and s390x build and
+  load `spl.ko`/`zfs.ko`; Ubuntu noble ppc64le fails upstream at modpost on
+  GPL-only `cpu_feature_keys`; Ubuntu noble armhf fails upstream on the 32-bit
+  `ZFSCTL_INO_SNAPDIR` overflow warning-as-error; Debian non-amd64 cannot
+  build modules on this amd64 host due the kbuild source gap; Ubuntu i386 is
+  not published. The generic `example-kbuild` recipe is the portable module
+  build fallback where OpenZFS fails.
+- **AlmaLinux/RockyLinux ppc64le/s390x:** repositories publish generic/debug
+  kernels; the optional RT repository responds but has no `kernel-rt-core` for
+  ppc64le/s390x (explicit error); Rocky 8 ppc64le/s390x repositories are
+  missing; Rocky 10 serves a riscv64 repository but riscv64 is intentionally
+  not enabled for Alma/Rocky in Phase E. These kernels do not ship 9p modules
+  (or `CONFIG_NET_9P` is disabled); `/mnt/host` share is unavailable while
+  embedded `run --cmd`, `test`, and SSH shell work.
 - **Flavor validation coverage:** full fetch/build/boot was validated for
   Debian trixie amd64 RT, cloud, generic (cached) and arm64 16k fetch-only;
   Ubuntu 24.04 lowlatency, unsigned and 26.10 realtime; AlmaLinux 9 RT;
@@ -1598,6 +1856,34 @@ for id in \
 done
 ```
 
+### Architecture examples
+
+```sh
+# RISC-V (Debian trixie boot; Ubuntu noble full OpenZFS workflow)
+$K list --distro debian --release trixie --arch riscv64
+$K fetch --distro debian --release trixie --arch riscv64 --latest
+$K run debian-trixie-default-generic-riscv64-6.12.117+deb13 \
+  --recipe example-kbuild --label riscv --cmd 'uname -m; uname -r'
+$K fetch --distro ubuntu --release noble --stream ga --arch riscv64 \
+  --flavor generic --latest
+$K build ubuntu-24.04-ga-generic-riscv64-7.0.0-43-generic \
+  --recipe example-kbuild --label riscv
+$K test ubuntu-24.04-ga-generic-riscv64-7.0.0-43-generic \
+  --recipe openzfs --label riscv-openzfs --mode isolcpus --bind 0
+
+# ppc64le / s390x / armhf / i386 listings and builds
+$K list --distro debian --release trixie --arch ppc64le --flavor 64k
+$K list --distro ubuntu --release noble --arch s390x
+$K list --distro debian --release trixie --arch armhf --flavor rt
+$K list --distro debian --release bookworm --arch i386 --flavor pae
+$K list --distro almalinux --release 9 --arch ppc64le
+$K list --distro rocky --release 9 --arch s390x
+# Explicit unsupported combinations fail clearly (no fallback):
+$K list --distro ubuntu --arch i386
+$K list --distro fedora --arch riscv64
+$K list --distro debian --release trixie --arch i386
+```
+
 ## Clean
 
 Use `clean` instead of `rm -rf` of data directories. All scopes accept
@@ -1636,7 +1922,7 @@ $K clean all --yes --include-pinned --include-ssh-keys
 | `builds` | `build/` label directories/contents (legacy `<id>/<label>` and recipe-qualified `<id>/<recipe>/<label>`) and empty build dirs | Never deletes kernels; filters kernel/label/identity/flavor/older-than (`--label` matches the final label component in nested recipe paths). |
 | `kernels` | `kernels/<id>` extraction dirs (root, vmlinuz, manifest, boot-modules) | Pinned kernels skipped unless `--include-pinned`; custom extractions are kernels and are removed when selected; builds/logs/userland preserved. |
 | `packages` | `cache/pkgs/`, legacy `cache/debs/`, `.part` package partials | Downloaded packages only; filters distro/release/arch/older-than. |
-| `images` | Derived/cache images: `cache/{init,init.stamp,busybox,dropbear,qga,rootfs,rootfs.stamp}`, `cache/arm64/...` equivalents, `cache/boot-images/`, `cache/tool-libs/` | Never kernels/builds/indexes/meta/packages/SSH/locks; `--arch` selects arch-specific cache entries (`boot-images` is arm64-derived; shared `tool-libs` is removed only when no `--arch` filter is given); older-than uses each known path’s own mtime. |
+| `images` | Derived/cache images: `cache/{init,init.stamp,busybox,dropbear,qga,rootfs,rootfs.stamp}`, per-arch `cache/{arm64,riscv64,ppc64le,s390x,armhf,i386}/...` equivalents, `cache/boot-images/`, `cache/tool-libs/` | Never kernels/builds/indexes/meta/packages/SSH/locks; `--arch` accepts canonical names/aliases and selects that arch cache directory (`boot-images` is shared derived metadata and is removed when cleaning any non-amd64 arch or with no filter; shared `tool-libs` is removed only when no `--arch` filter is given); older-than uses each known path’s own mtime. |
 | `indexes` | `cache/index/`, `cache/meta/` | Forces metadata refresh next time; filters distro/release/stream/arch/older-than. |
 | `temp` | `cache/tmp/` entries, `.part`/temporary files, unlocked stale lock files in `cache/locks/` | PID/lock safe: entries encoding a live PID or held by an active `fcntl.flock` lock are skipped and reported; active temp/locks are never removed. |
 | `userland` | `userland/` export labels/dir (legacy `<label>` and nested `<recipe>/<label>`) | Filters label/older-than; empty recipe containers are pruned. |
@@ -1650,8 +1936,9 @@ $K clean all --yes --include-pinned --include-ssh-keys
 - **`--distro`, `--release`, `--stream`, `--arch`:** repeatable exact matches
   (case-insensitive) against manifest identity for `kernels`/`logs`/`builds`,
   against path identities for `packages`/`indexes`, and `--arch` for `images`.
-  `--arch` accepts canonical amd64/arm64 aliases and invalid values fail
-  clearly. Unsupported filter/scope combinations fail rather than silently
+  `--arch` accepts all canonical architectures and aliases (`rv64`, `ppc64el`,
+  `armv7l`, `i686`, etc.) and invalid values fail clearly. Unsupported
+  filter/scope combinations fail rather than silently
   ignoring the filter (for `clean all`, unsupported combinations skip that
   scope with a reported note).
 - **`--flavor` (kernels/logs/builds):** matches the five-field identity/flavor

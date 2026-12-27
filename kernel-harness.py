@@ -6,8 +6,10 @@ Reusable direct-kernel QEMU test harness.
 Fetches individual kernel/header packages from Debian, Ubuntu, Fedora,
 AlmaLinux, RockyLinux and optionally configured RHEL repositories (not cloud
 images), builds recipe-declared kernel modules against those headers on the
-host, and boots the kernel with a tiny initramfs in QEMU. Supports amd64 and
-arm64.
+host, and boots the kernel with a tiny initramfs in QEMU. Canonical
+architectures: amd64, arm64, riscv64, ppc64le, s390x, armhf and i386 (aliases
+such as x86_64, aarch64, riscv/rv64, ppc64el/powerpc64le, arm32/armv7l and
+x86/i686 are accepted where each distro publishes that architecture).
 
 Recipes are drop-in directories under recipes/<name>/ with a recipe.json
 manifest defining project-specific build, module, userland and test details.
@@ -101,6 +103,9 @@ GUEST_MODULES = (
     "virtio_net", "virtio_pci", "9p", "9pnet", "9pnet_virtio",
     "virtio_console",
 )
+GUEST_MODULES_S390X = (
+    "virtio_net", "9p", "9pnet", "9pnet_virtio", "virtio_console",
+)
 GUEST_DEVICES = (
     ("dev/console", stat.S_IFCHR | 0o600, 5, 1),
     ("dev/null", stat.S_IFCHR | 0o666, 1, 3),
@@ -113,7 +118,9 @@ GUEST_DEVICES = (
 # package extraction and manifest normalization.  Shared by all adapters.
 # ---------------------------------------------------------------------------
 
-CANONICAL_ARCHES = ("amd64", "arm64")
+CANONICAL_ARCHES = (
+    "amd64", "arm64", "riscv64", "ppc64le", "s390x", "armhf", "i386",
+)
 ARCH_ALIASES = {
     "amd64": "amd64",
     "x86_64": "amd64",
@@ -121,6 +128,55 @@ ARCH_ALIASES = {
     "x64": "amd64",
     "arm64": "arm64",
     "aarch64": "arm64",
+    "riscv64": "riscv64",
+    "riscv": "riscv64",
+    "rv64": "riscv64",
+    "ppc64le": "ppc64le",
+    "ppc64el": "ppc64le",
+    "powerpc64le": "ppc64le",
+    "s390x": "s390x",
+    "armhf": "armhf",
+    "arm32": "armhf",
+    "armv7l": "armhf",
+    "armv7": "armhf",
+    "i386": "i386",
+    "x86": "i386",
+    "i686": "i386",
+    "ia32": "i386",
+}
+DEBIAN_REPO_ARCHES = {
+    "amd64": "amd64", "arm64": "arm64", "riscv64": "riscv64",
+    "ppc64le": "ppc64el", "s390x": "s390x", "armhf": "armhf",
+    "i386": "i386",
+}
+DEBIAN_ARCH_PROFILES = {
+    "amd64": {"repo_arch": "amd64", "package_arch": "amd64",
+              "style": "legacy"},
+    "arm64": {"repo_arch": "arm64", "package_arch": "arm64",
+              "style": "legacy"},
+    "riscv64": {"repo_arch": "riscv64", "package_arch": "riscv64",
+                "style": "simple"},
+    "ppc64le": {"repo_arch": "ppc64el", "package_arch": "powerpc64le",
+                "style": "ppc64le"},
+    "s390x": {"repo_arch": "s390x", "package_arch": "s390x",
+              "style": "simple"},
+    "armhf": {"repo_arch": "armhf", "package_arch": "armmp",
+              "style": "armhf"},
+    "i386": {"repo_arch": "i386", "package_arch": "686",
+             "style": "i386"},
+}
+DEBIAN_RELEASE_ARCHES = {
+    "trixie": ("amd64", "arm64", "riscv64", "ppc64le", "s390x",
+               "armhf"),
+    "forky": ("amd64", "arm64", "riscv64", "ppc64le", "s390x",
+              "armhf"),
+    "sid": ("amd64", "arm64", "riscv64", "ppc64le", "s390x",
+            "armhf"),
+    "experimental": ("amd64", "arm64", "ppc64le", "s390x", "armhf"),
+    "bookworm": ("amd64", "arm64", "ppc64le", "s390x", "armhf",
+                 "i386"),
+    "bullseye": ("amd64", "arm64", "ppc64le", "s390x", "armhf",
+                 "i386"),
 }
 INDEX_TTL = 24 * 3600
 PRUNE_STALE_AGE = 6 * 3600
@@ -135,7 +191,17 @@ DEBIAN_ABS_PATH_PREFIXES = (
 UBUNTU_REPO_BASES = {
     "amd64": "https://archive.ubuntu.com/ubuntu",
     "arm64": "https://ports.ubuntu.com/ubuntu-ports",
+    "riscv64": "https://ports.ubuntu.com/ubuntu-ports",
+    "ppc64le": "https://ports.ubuntu.com/ubuntu-ports",
+    "s390x": "https://ports.ubuntu.com/ubuntu-ports",
+    "armhf": "https://ports.ubuntu.com/ubuntu-ports",
 }
+UBUNTU_REPO_ARCHES = {
+    "amd64": "amd64", "arm64": "arm64", "riscv64": "riscv64",
+    "ppc64le": "ppc64el", "s390x": "s390x", "armhf": "armhf",
+}
+UBUNTU_ARCHES = ("amd64", "arm64", "riscv64", "ppc64le", "s390x",
+                 "armhf")
 UBUNTU_POCKETS = (
     ("release", ""),
     ("updates", "-updates"),
@@ -164,6 +230,7 @@ FEDORA_BODHI_RELEASES_URL = (
     "https://bodhi.fedoraproject.org/releases?state=current")
 FEDORA_REPO_ROOT = "https://dl.fedoraproject.org/pub/fedora/linux"
 FEDORA_REPO_ARCHES = {"amd64": "x86_64", "arm64": "aarch64"}
+FEDORA_ARCHES = ("amd64", "arm64")
 FEDORA_STREAMS = ("default",)
 FEDORA_RELEASE_RE = re.compile(r"^F(\d+)$")
 FEDORA_ABS_PATH_PREFIXES = (b"/usr/src/kernels/",)
@@ -175,7 +242,11 @@ FEDORA_PKG_MODULES_CORE = "kernel-modules-core"
 FEDORA_PKG_MODULES = "kernel-modules"
 FEDORA_PKG_MODULES_EXTRA = "kernel-modules-extra"
 RHEL_FAMILY_NAMES = ("almalinux", "rocky", "rhel")
-RHEL_FAMILY_REPO_ARCHES = {"amd64": "x86_64", "arm64": "aarch64"}
+RHEL_FAMILY_REPO_ARCHES = {
+    "amd64": "x86_64", "arm64": "aarch64",
+    "ppc64le": "ppc64le", "s390x": "s390x",
+}
+RHEL_FAMILY_ARCHES = ("amd64", "arm64", "ppc64le", "s390x")
 RHEL_FAMILY_STREAMS = ("default",)
 RHEL_FAMILY_MAJORS = ("8", "9", "10")
 RHEL_FAMILY_ABS_PATH_PREFIXES = (b"/usr/src/kernels/",)
@@ -1775,6 +1846,13 @@ class DistroAdapter:
     def repo_arch(self, arch):
         return canonical_arch(arch)
 
+    def validate_arch(self, arch, release=None):
+        arch = canonical_arch(arch)
+        if arch not in self.arches:
+            fail(f"architecture '{arch}' is not supported for "
+                 f"{self.name}; supported: {', '.join(self.arches)}")
+        return arch
+
     def split_suite(self, suite):
         raise NotImplementedError
 
@@ -2108,26 +2186,32 @@ def discover_debian_artifacts(root, staging, arch, suffix,
     vmlinuz_paths = []
     boot = root / "boot"
     if boot.is_dir():
-        vmlinuz_paths.extend(sorted(
-            p for p in boot.glob("vmlinuz-*")
-            if p.is_file() or p.is_symlink()))
+        for pattern in ("vmlinuz-*", "vmlinux-*", "Image-*"):
+            vmlinuz_paths.extend(sorted(
+                p for p in boot.glob(pattern)
+                if p.is_file() or p.is_symlink()))
     for base in (root / "usr/lib/modules", root / "lib/modules"):
         if not base.is_dir():
             continue
         for moddir in sorted(base.iterdir()):
             if not moddir.is_dir():
                 continue
-            path = moddir / "vmlinuz"
-            if path.is_file() or path.is_symlink():
-                vmlinuz_paths.append(path)
+            for name in ("vmlinuz", "vmlinux", "Image"):
+                path = moddir / name
+                if path.is_file() or path.is_symlink():
+                    vmlinuz_paths.append(path)
     if not vmlinuz_paths:
-        fail(f"no vmlinuz found in extracted packages for {desc}")
+        fail(f"no kernel image (vmlinuz/vmlinux) found in extracted "
+             f"packages for {desc}")
     hint = kernel_release_hint or f"{suffix}-{arch}"
     vmlinuz = _choose_kernel_file(vmlinuz_paths, hint)
     kernel_release = None
-    if vmlinuz.name.startswith("vmlinuz-"):
-        kernel_release = vmlinuz.name[len("vmlinuz-"):]
-    elif vmlinuz.name == "vmlinuz":
+    for prefix in ("vmlinuz-", "vmlinux-", "Image-"):
+        if vmlinuz.name.startswith(prefix):
+            kernel_release = vmlinuz.name[len(prefix):]
+            break
+    if kernel_release is None and vmlinuz.name in (
+            "vmlinuz", "vmlinux", "Image"):
         kernel_release = vmlinuz.parent.name
     if not kernel_release:
         kernel_release = hint
@@ -2561,7 +2645,8 @@ def build_debian_manifest(cand, target_id, final_dir, staging, records,
 
 DEBIAN_FLAVORS = (
     "generic", "cloud", "rt", "unsigned", "16k", "cloud-unsigned",
-    "rt-unsigned", "16k-unsigned", "debug",
+    "rt-unsigned", "16k-unsigned", "debug", "64k", "lpae", "pae",
+    "pae-unsigned",
 )
 DEBIAN_FLAVOR_ALIASES = {"dbg": "debug"}
 DEBIAN_FLAVOR_NOTES = {
@@ -2578,8 +2663,25 @@ class DebianAdapter(DistroAdapter):
     flavor_aliases = DEBIAN_FLAVOR_ALIASES
     flavor_notes = DEBIAN_FLAVOR_NOTES
 
+    def validate_arch(self, arch, release=None):
+        arch = canonical_arch(arch)
+        if release is None:
+            return arch
+        base, _stream = debian_split_suite(str(release))
+        allowed = DEBIAN_RELEASE_ARCHES.get(base, CANONICAL_ARCHES)
+        if arch not in allowed:
+            fail(f"architecture '{arch}' is not supported for Debian "
+                 f"release '{base}': no linux-image packages are "
+                 f"published for {arch} (supported for {base}: "
+                 f"{', '.join(allowed)})")
+        return arch
+
     def repo_arch(self, arch):
-        return canonical_arch(arch)
+        return DEBIAN_REPO_ARCHES[canonical_arch(arch)]
+
+    def package_arch(self, arch):
+        return DEBIAN_ARCH_PROFILES[canonical_arch(arch)][
+            "package_arch"]
 
     def split_suite(self, suite):
         return debian_split_suite(suite)
@@ -2760,6 +2862,8 @@ class DebianAdapter(DistroAdapter):
                 stream == "default"):
             release, stream = debian_split_suite(release)
         self.validate_stream(stream)
+        arch = self.validate_arch(arch, release)
+        repo_arch = self.repo_arch(arch)
         suite = release if stream == "default" else f"{release}-{stream}"
         if suite not in REPOS:
             fail(f"release '{release}' stream '{stream}' is not published "
@@ -2799,11 +2903,11 @@ class DebianAdapter(DistroAdapter):
             repo = REPOS[suite]
             release_url = join_url(repo, f"dists/{suite}/Release")
             index_url = join_url(
-                repo, f"dists/{suite}/main/binary-{arch}/Packages.xz")
+                repo, f"dists/{suite}/main/binary-{repo_arch}/Packages.xz")
             print(f"fetching {index_url} ...", file=sys.stderr)
             release_bytes = http_get_bytes(release_url)
             raw = http_get_bytes(index_url)
-            rel_path = f"main/binary-{arch}/Packages.xz"
+            rel_path = f"main/binary-{repo_arch}/Packages.xz"
             checksums = parse_apt_release_checksums(
                 release_bytes.decode("utf-8", "replace"))
             ctype, expected, sha256 = verify_apt_index_bytes(
@@ -2821,6 +2925,7 @@ class DebianAdapter(DistroAdapter):
                 "release": release,
                 "stream": stream,
                 "arch": arch,
+                "repo_arch": repo_arch,
                 "release_url": release_url,
                 "index_url": index_url,
                 "index_checksum_type": ctype,
@@ -2835,6 +2940,7 @@ class DebianAdapter(DistroAdapter):
                 "release": release,
                 "stream": stream,
                 "arch": arch,
+                "repo_arch": repo_arch,
                 "suite": suite,
                 "fetched": fetched,
                 "source": source,
@@ -2855,33 +2961,87 @@ class DebianAdapter(DistroAdapter):
 
     @staticmethod
     def _parse_image_package(name, arch):
+        arch = canonical_arch(arch)
+        prof = DEBIAN_ARCH_PROFILES[arch]
         if not name.startswith("linux-image-"):
             return None
         rest = name[len("linux-image-"):]
         if not rest or rest.endswith(("-dbg", "-signed-template")):
             return None
+        if prof["style"] == "legacy":
+            unsigned = rest.endswith("-unsigned")
+            if unsigned:
+                rest = rest[:-len("-unsigned")]
+            build = "generic"
+            if rest.endswith(f"-{arch}-16k"):
+                build = "16k"
+                base = rest[:-len(f"-{arch}-16k")]
+            elif rest.endswith(f"-{arch}"):
+                base = rest[:-len(f"-{arch}")]
+                if base.endswith("-cloud"):
+                    build = "cloud"
+                    base = base[:-len("-cloud")]
+                elif base.endswith("-rt"):
+                    build = "rt"
+                    base = base[:-len("-rt")]
+            else:
+                return None
+            if not base or not re.match(r"^\d", base):
+                return None
+            flavor = build if build != "generic" else "generic"
+            if unsigned:
+                flavor = ("unsigned" if build == "generic"
+                          else f"{build}-unsigned")
+            return {
+                "base_version": base,
+                "build": build,
+                "unsigned": unsigned,
+                "flavor": flavor,
+            }
         unsigned = rest.endswith("-unsigned")
         if unsigned:
             rest = rest[:-len("-unsigned")]
-        build = "generic"
-        if rest.endswith(f"-{arch}-16k"):
-            build = "16k"
-            base = rest[:-len(f"-{arch}-16k")]
-        elif rest.endswith(f"-{arch}"):
-            base = rest[:-len(f"-{arch}")]
-            if base.endswith("-cloud"):
-                build = "cloud"
-                base = base[:-len("-cloud")]
-            elif base.endswith("-rt"):
+        style = prof["style"]
+        base = None
+        build = None
+        if style == "simple":
+            suffix = f"-{prof['package_arch']}"
+            if rest.endswith(suffix):
+                base = rest[:-len(suffix)]
+                build = "generic"
+        elif style == "ppc64le":
+            if rest.endswith("-powerpc64le-64k"):
+                base = rest[:-len("-powerpc64le-64k")]
+                build = "64k"
+            elif rest.endswith("-powerpc64le"):
+                base = rest[:-len("-powerpc64le")]
+                build = "generic"
+        elif style == "armhf":
+            if rest.endswith("-rt-armmp"):
+                base = rest[:-len("-rt-armmp")]
                 build = "rt"
-                base = base[:-len("-rt")]
-        else:
-            return None
-        if not base or not re.match(r"^\d", base):
+            elif rest.endswith("-armmp-lpae"):
+                base = rest[:-len("-armmp-lpae")]
+                build = "lpae"
+            elif rest.endswith("-armmp"):
+                base = rest[:-len("-armmp")]
+                build = "generic"
+        elif style == "i386":
+            if rest.endswith("-rt-686-pae"):
+                base = rest[:-len("-rt-686-pae")]
+                build = "rt"
+            elif rest.endswith("-686-pae"):
+                base = rest[:-len("-686-pae")]
+                build = "pae"
+            elif rest.endswith("-686"):
+                base = rest[:-len("-686")]
+                build = "generic"
+        if not base or build is None or not re.match(r"^\d", base):
             return None
         flavor = build if build != "generic" else "generic"
         if unsigned:
-            flavor = "unsigned" if build == "generic" else f"{build}-unsigned"
+            flavor = ("unsigned" if build == "generic"
+                      else f"{build}-unsigned")
         return {
             "base_version": base,
             "build": build,
@@ -2891,26 +3051,56 @@ class DebianAdapter(DistroAdapter):
 
     @staticmethod
     def _flavor_package_names(base, build, arch):
-        if build == "16k":
-            token = f"{base}-16k"
-            headers = f"linux-headers-{base}-{arch}-16k"
-            modules = f"linux-modules-{base}-{arch}-16k"
-            kernel_release = f"{base}-{arch}-16k"
-        elif build == "cloud":
-            token = f"{base}-cloud"
-            headers = f"linux-headers-{base}-cloud-{arch}"
-            modules = f"linux-modules-{base}-cloud-{arch}"
-            kernel_release = f"{base}-cloud-{arch}"
-        elif build == "rt":
-            token = f"{base}-rt"
-            headers = f"linux-headers-{base}-rt-{arch}"
-            modules = f"linux-modules-{base}-rt-{arch}"
-            kernel_release = f"{base}-rt-{arch}"
+        arch = canonical_arch(arch)
+        prof = DEBIAN_ARCH_PROFILES[arch]
+        if prof["style"] == "legacy":
+            if build == "16k":
+                token = f"{base}-16k"
+                headers = f"linux-headers-{base}-{arch}-16k"
+                modules = f"linux-modules-{base}-{arch}-16k"
+                kernel_release = f"{base}-{arch}-16k"
+            elif build == "cloud":
+                token = f"{base}-cloud"
+                headers = f"linux-headers-{base}-cloud-{arch}"
+                modules = f"linux-modules-{base}-cloud-{arch}"
+                kernel_release = f"{base}-cloud-{arch}"
+            elif build == "rt":
+                token = f"{base}-rt"
+                headers = f"linux-headers-{base}-rt-{arch}"
+                modules = f"linux-modules-{base}-rt-{arch}"
+                kernel_release = f"{base}-rt-{arch}"
+            else:
+                token = base
+                headers = f"linux-headers-{base}-{arch}"
+                modules = f"linux-modules-{base}-{arch}"
+                kernel_release = f"{base}-{arch}"
+            return token, headers, modules, kernel_release
+        style = prof["style"]
+        if style == "simple":
+            pkg_suffix, token_suffix = prof["package_arch"], ""
+        elif style == "ppc64le":
+            pkg_suffix, token_suffix = {
+                "generic": ("powerpc64le", ""),
+                "64k": ("powerpc64le-64k", "-64k"),
+            }[build]
+        elif style == "armhf":
+            pkg_suffix, token_suffix = {
+                "generic": ("armmp", ""),
+                "lpae": ("armmp-lpae", "-lpae"),
+                "rt": ("rt-armmp", "-rt"),
+            }[build]
+        elif style == "i386":
+            pkg_suffix, token_suffix = {
+                "generic": ("686", ""),
+                "pae": ("686-pae", "-pae"),
+                "rt": ("rt-686-pae", "-rt"),
+            }[build]
         else:
-            token = base
-            headers = f"linux-headers-{base}-{arch}"
-            modules = f"linux-modules-{base}-{arch}"
-            kernel_release = f"{base}-{arch}"
+            fail(f"unsupported Debian package style for {arch}")
+        token = f"{base}{token_suffix}"
+        headers = f"linux-headers-{base}-{pkg_suffix}"
+        modules = f"linux-modules-{base}-{pkg_suffix}"
+        kernel_release = f"{base}-{pkg_suffix}"
         return token, headers, modules, kernel_release
 
     def _candidate_from_image(self, name, parsed, packages, release, stream,
@@ -2971,8 +3161,9 @@ class DebianAdapter(DistroAdapter):
             "flavor": flavor,
             "signing": "unsigned" if parsed["unsigned"] else "signed",
             "arch": arch,
-            "distro_arch": arch,
-            "repo_arch": arch,
+            "distro_arch": DEBIAN_ARCH_PROFILES[arch]["repo_arch"],
+            "repo_arch": DEBIAN_ARCH_PROFILES[arch]["repo_arch"],
+            "package_arch": DEBIAN_ARCH_PROFILES[arch]["package_arch"],
             "suite": (release if stream == "default"
                       else f"{release}-{stream}"),
             "suffix": token,
@@ -3075,6 +3266,18 @@ class DebianAdapter(DistroAdapter):
                         fail(self.flavor_unavailable_message(
                             flavor, release, stream, arch,
                             reason="16k-page kernels are arm64-only"))
+                if flavor in ("pae", "pae-unsigned") and arch != "i386":
+                    fail(self.flavor_unavailable_message(
+                        flavor, release, stream, arch,
+                        reason="pae kernels are i386-only"))
+                if flavor == "lpae" and arch != "armhf":
+                    fail(self.flavor_unavailable_message(
+                        flavor, release, stream, arch,
+                        reason="lpae kernels are armhf-only"))
+                if flavor == "64k" and arch != "ppc64le":
+                    fail(self.flavor_unavailable_message(
+                        flavor, release, stream, arch,
+                        reason="64k-page kernels are ppc64le-only"))
                 available = sorted({c["flavor"] for c in cands})
                 fail(self.flavor_unavailable_message(
                     flavor, release, stream, arch,
@@ -3208,7 +3411,44 @@ class DebianAdapter(DistroAdapter):
         arch = canonical_arch(km.get("arch") or "amd64")
         if not suite or suite not in REPOS or not suffix:
             return None
-        name = f"linux-modules-{suffix}-{arch}"
+        flavor = normalize_flavor(km.get("flavor"))
+        prof = DEBIAN_ARCH_PROFILES[arch]
+        if prof["style"] == "legacy":
+            name = f"linux-modules-{suffix}-{arch}"
+        else:
+            build = {
+                "generic": "generic", "unsigned": "generic",
+                "rt": "rt", "rt-unsigned": "rt",
+                "lpae": "lpae", "lpae-unsigned": "lpae",
+                "pae": "pae", "pae-unsigned": "pae",
+                "64k": "64k", "64k-unsigned": "64k",
+                "cloud": "cloud", "cloud-unsigned": "cloud",
+                "16k": "16k", "16k-unsigned": "16k",
+            }.get(flavor, "generic")
+            try:
+                token, _headers, modules, _kr = \
+                    self._flavor_package_names(suffix, "generic", arch) \
+                    if build == "generic" else (None, None, None, None)
+            except (KeyError, HarnessError):
+                token = _headers = modules = None
+            if build != "generic":
+                try:
+                    # km.suffix is the candidate version token, not the
+                    # package base; strip the variant suffix if present.
+                    token_suffix = {
+                        "rt": "-rt", "lpae": "-lpae", "pae": "-pae",
+                        "64k": "-64k",
+                    }.get(build, "")
+                    base = suffix
+                    if token_suffix and base.endswith(token_suffix):
+                        base = base[:-len(token_suffix)]
+                    _t, _h, modules, _kr = self._flavor_package_names(
+                        base, build, arch)
+                except (KeyError, HarnessError):
+                    modules = None
+            if modules is None:
+                return None
+            name = modules
         release, stream = self.split_suite(suite)
         try:
             packages, _meta = self.load_index(
@@ -3729,17 +3969,19 @@ UBUNTU_FLAVOR_NOTES = {}
 
 class UbuntuAdapter(DistroAdapter):
     name = "ubuntu"
-    arches = CANONICAL_ARCHES
+    arches = UBUNTU_ARCHES
     streams = UBUNTU_STREAMS
     flavors = UBUNTU_FLAVORS
     flavor_aliases = UBUNTU_FLAVOR_ALIASES
     flavor_notes = UBUNTU_FLAVOR_NOTES
 
     def repo_arch(self, arch):
-        return canonical_arch(arch)
+        arch = self.validate_arch(arch)
+        return UBUNTU_REPO_ARCHES[arch]
 
     def repo_base(self, arch):
-        return UBUNTU_REPO_BASES[canonical_arch(arch)]
+        arch = self.validate_arch(arch)
+        return UBUNTU_REPO_BASES[arch]
 
     def split_suite(self, suite):
         m = re.match(r"^([^-]+)-(ga|hwe|backports)$", str(suite or ""))
@@ -3854,6 +4096,7 @@ class UbuntuAdapter(DistroAdapter):
                      f"<kernel-release> (legacy IDs omit flavor)")
             id_release, id_stream, _id_flavor, id_arch, _id_token = \
                 parsed_id
+            self.validate_arch(id_arch)
             arch_args = parse_arch_args(getattr(args, "arch", None))
             if arch_args and arch_args[0] != id_arch:
                 fail(f"kernel id '{query_id}' is for arch {id_arch}, "
@@ -3921,6 +4164,7 @@ class UbuntuAdapter(DistroAdapter):
             cached = read_cached()
             if cached is not None:
                 return cached
+        repo_arch = self.repo_arch(arch)
         repo_base = self.repo_base(arch)
         codename = series_entry["name"]
         pocket_dir = codename + pocket_suffix
@@ -3928,7 +4172,7 @@ class UbuntuAdapter(DistroAdapter):
         release_url = join_url(dists_base, "Release")
         inrelease_url = join_url(dists_base, "InRelease")
         release_gpg_url = join_url(dists_base, "Release.gpg")
-        print(f"fetching Ubuntu {pocket_dir}/{arch} metadata ...",
+        print(f"fetching Ubuntu {pocket_dir}/{repo_arch} metadata ...",
               file=sys.stderr)
         inrelease_bytes, _code = http_get_optional(inrelease_url)
         release_bytes = None
@@ -3948,6 +4192,8 @@ class UbuntuAdapter(DistroAdapter):
                 source = {
                     "available": False,
                     "repository": repo_base,
+                    "arch": arch,
+                    "repo_arch": repo_arch,
                     "pocket": pocket_label,
                     "pocket_suffix": pocket_suffix,
                     "pocket_dir": pocket_dir,
@@ -3978,27 +4224,29 @@ class UbuntuAdapter(DistroAdapter):
         rel_path = None
         packages_ext = None
         for ext in (".xz", ".gz", ".bz2"):
-            cand_rel = f"main/binary-{arch}/Packages{ext}"
+            cand_rel = f"main/binary-{repo_arch}/Packages{ext}"
             if any(cand_rel in checksums.get(t, {})
                    for t in ("sha256", "sha512")):
                 rel_path = cand_rel
                 packages_ext = ext
                 break
         if rel_path is None:
-            fail(f"Ubuntu {metadata_kind} for {pocket_dir}/{arch} lists no "
-                 f"SHA256/SHA512-checksummed Packages.xz/.gz/.bz2 "
-                 f"({metadata_url})")
+            fail(f"Ubuntu {metadata_kind} for {pocket_dir}/{repo_arch} "
+                 f"lists no SHA256/SHA512-checksummed "
+                 f"Packages.xz/.gz/.bz2 ({metadata_url})")
         packages_url = join_url(dists_base, rel_path)
         raw, raw_code = http_get_optional(packages_url)
         fetched = int(time.time())
         if raw is None:
             if required:
                 fail(f"Ubuntu series {release} ({codename}) pocket "
-                     f"'{pocket_dir}' has no {arch} Packages index: "
+                     f"'{pocket_dir}' has no {repo_arch} Packages index: "
                      f"cannot fetch {packages_url}: HTTP {raw_code}")
             source = {
                 "available": False,
                 "repository": repo_base,
+                "arch": arch,
+                "repo_arch": repo_arch,
                 "pocket": pocket_label,
                 "pocket_suffix": pocket_suffix,
                 "pocket_dir": pocket_dir,
@@ -4040,6 +4288,8 @@ class UbuntuAdapter(DistroAdapter):
         source = {
             "available": True,
             "repository": repo_base,
+            "arch": arch,
+            "repo_arch": repo_arch,
             "pocket": pocket_label,
             "pocket_suffix": pocket_suffix,
             "pocket_dir": pocket_dir,
@@ -4115,7 +4365,8 @@ class UbuntuAdapter(DistroAdapter):
 
     def load_index(self, data_dir, release, stream, arch, refresh=False):
         data_dir = Path(data_dir)
-        arch = canonical_arch(arch)
+        arch = self.validate_arch(arch)
+        repo_arch = self.repo_arch(arch)
         self.validate_stream(stream)
         series_entry = self._resolve_release(
             data_dir, release, refresh=refresh, strict=True,
@@ -4146,6 +4397,7 @@ class UbuntuAdapter(DistroAdapter):
                 "series": series_entry["name"],
                 "stream": stream,
                 "arch": arch,
+                "repo_arch": repo_arch,
                 "suite": suite,
                 "fetched": obj.get("fetched"),
                 "source": src if isinstance(src, dict) else {},
@@ -4196,6 +4448,7 @@ class UbuntuAdapter(DistroAdapter):
                 "series": series_entry["name"],
                 "stream": stream,
                 "arch": arch,
+                "repo_arch": repo_arch,
                 "suite": suite,
                 "pockets": [p[0] for p in UBUNTU_POCKETS],
                 "pocket_dirs": [s["pocket_dir"] for s in indexes
@@ -4220,6 +4473,7 @@ class UbuntuAdapter(DistroAdapter):
                 "series": series_entry["name"],
                 "stream": stream,
                 "arch": arch,
+                "repo_arch": repo_arch,
                 "suite": suite,
                 "fetched": fetched,
                 "source": source,
@@ -4526,8 +4780,8 @@ class UbuntuAdapter(DistroAdapter):
             "flavor": flavor,
             "signing": signing,
             "arch": arch,
-            "distro_arch": arch,
-            "repo_arch": arch,
+            "distro_arch": self.repo_arch(arch),
+            "repo_arch": self.repo_arch(arch),
             "suite": f"{release}-{stream}",
             "series": series_codename,
             "suffix": kernel_release,
@@ -5991,18 +6245,77 @@ def load_repomd_repository(data_dir, repo_base, cache_dir, repo_arch,
             tmp_open.unlink(missing_ok=True)
 
 
+def _elf_machine_bytes(data):
+    if len(data) < 20 or data[:4] != b"\x7fELF":
+        return None
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_data not in (1, 2):
+        return None
+    endian = "<" if ei_data == 1 else ">"
+    machine = struct.unpack_from(endian + "H", data, 18)[0]
+    if machine == 62:
+        return "x86_64" if ei_data == 1 else "x86_64-be"
+    if machine == 183:
+        return "aarch64" if ei_data == 1 else "aarch64-be"
+    if machine == 3:
+        return "i386" if ei_data == 1 else "i386-be"
+    if machine == 40:
+        if ei_data != 1:
+            return "arm-be"
+        if len(data) >= 40:
+            e_flags = struct.unpack_from(endian + "I", data, 36)[0]
+            eabi = e_flags & 0xff000000
+            if eabi and eabi < 0x04000000:
+                return "arm-eabi-old"
+        return "armhf"
+    if machine == 243:
+        if ei_data != 1:
+            return "riscv-be"
+        return "riscv64" if ei_class == 2 else "riscv32"
+    if machine == 21:
+        return "ppc64le" if ei_data == 1 else "ppc64"
+    if machine == 22:
+        return "s390x" if ei_data == 2 else "s390x-le"
+    return f"elf-{machine}"
+
+
 def _elf_machine(path):
     try:
         with open(path, "rb") as f:
-            data = f.read(20)
+            data = f.read(64)
     except OSError:
         return None
-    if len(data) < 20 or data[:4] != b"\x7fELF":
-        return None
-    endian = "<" if data[5] == 1 else ">"
-    machine = struct.unpack(endian + "H", data[18:20])[0]
-    return {62: "x86_64", 183: "aarch64", 3: "i386", 40: "arm"}.get(
-        machine, f"elf-{machine}")
+    return _elf_machine_bytes(data)
+
+
+def _detect_vmlinuz_format_bytes(data):
+    fmt = "unknown"
+    if data[:4] == b"\x7fELF":
+        fmt = "elf-" + (_elf_machine_bytes(data) or "unknown")
+    elif len(data) >= 0x206 and data[0x202:0x206] == b"HdrS":
+        fmt = "bzImage"
+    elif len(data) >= 0x28 and data[0x24:0x28] == b"\x18\x28\x6f\x01":
+        fmt = "arm-zImage"
+    elif data[:2] == b"MZ":
+        if b"zimg" in data[:256]:
+            fmt = "efi-zboot"
+        elif data[0x38:0x3c] == b"RSC\x05" or \
+                data[0x30:0x38].startswith(b"RISCV"):
+            fmt = "pe-riscv64"
+        else:
+            fmt = "efi-pe"
+    elif data[:2] == b"\x00\x08":
+        fmt = "s390-image"
+    elif data[:2] == b"\x1f\x8b":
+        fmt = "gzip"
+    elif data[:4] == b"\xfd7zXZ\x00":
+        fmt = "xz"
+    elif data[:4] == b"\x28\xb5\x2f\xfd":
+        fmt = "zstd"
+    elif len(data) >= 0x3c and data[0x38:0x3c] == b"ARMd":
+        fmt = "arm64-image"
+    return fmt
 
 
 def detect_vmlinuz_format(path):
@@ -6013,22 +6326,8 @@ def detect_vmlinuz_format(path):
     except OSError:
         return {"format": "unreadable", "magic_hex": None,
                 "size": None}
-    fmt = "unknown"
-    if len(data) >= 0x206 and data[0x202:0x206] == b"HdrS":
-        fmt = "bzImage"
-    elif data[:2] == b"MZ":
-        fmt = "efi-zboot" if b"zimg" in data[:256] else "efi-pe"
-    elif data[:2] == b"\x1f\x8b":
-        fmt = "gzip"
-    elif data[:4] == b"\xfd7zXZ\x00":
-        fmt = "xz"
-    elif data[:4] == b"\x28\xb5\x2f\xfd":
-        fmt = "zstd"
-    elif len(data) >= 0x3c and data[0x38:0x3c] == b"ARMd":
-        fmt = "arm64-image"
-    return {"format": fmt, "magic_hex": data[:8].hex(),
-            "size": size}
-
+    return {"format": _detect_vmlinuz_format_bytes(data),
+            "magic_hex": data[:8].hex(), "size": size}
 
 def discover_rpm_artifacts(root, staging, arch, kernel_release_hint=None,
                            label=None):
@@ -6059,24 +6358,30 @@ def discover_rpm_artifacts(root, staging, arch, kernel_release_hint=None,
         for moddir in sorted(base.iterdir()):
             if not moddir.is_dir():
                 continue
-            path = moddir / "vmlinuz"
-            if path.is_file() or path.is_symlink():
-                vmlinuz_paths.append(path)
+            for name in ("vmlinuz", "vmlinux", "Image"):
+                path = moddir / name
+                if path.is_file() or path.is_symlink():
+                    vmlinuz_paths.append(path)
     boot = root / "boot"
     if boot.is_dir():
-        vmlinuz_paths.extend(sorted(
-            p for p in boot.glob("vmlinuz-*")
-            if p.is_file() or p.is_symlink()))
+        for pattern in ("vmlinuz-*", "vmlinux-*", "Image-*"):
+            vmlinuz_paths.extend(sorted(
+                p for p in boot.glob(pattern)
+                if p.is_file() or p.is_symlink()))
     if not vmlinuz_paths:
-        fail(f"no vmlinuz found in extracted RPM payload for {desc} "
+        fail(f"no kernel image (vmlinuz/vmlinux) found in extracted RPM "
+             f"payload for {desc} "
              f"(expected /lib/modules/<release>/vmlinuz)")
     hint = kernel_release_hint
     vmlinuz = _choose_kernel_file(vmlinuz_paths, hint)
     kernel_release = None
-    if vmlinuz.name == "vmlinuz":
+    for prefix in ("vmlinuz-", "vmlinux-", "Image-"):
+        if vmlinuz.name.startswith(prefix):
+            kernel_release = vmlinuz.name[len(prefix):]
+            break
+    if kernel_release is None and vmlinuz.name in (
+            "vmlinuz", "vmlinux", "Image"):
         kernel_release = vmlinuz.parent.name
-    elif vmlinuz.name.startswith("vmlinuz-"):
-        kernel_release = vmlinuz.name[len("vmlinuz-"):]
     if not kernel_release:
         kernel_release = hint or desc
     if hint and kernel_release != hint:
@@ -6540,7 +6845,7 @@ def _fetch_bodhi_fedora_releases():
             "release": rel,
             "name": name,
             "state": entry.get("state"),
-            "arches": [FEDORA_REPO_ARCHES[a] for a in CANONICAL_ARCHES],
+            "arches": [FEDORA_REPO_ARCHES[a] for a in FEDORA_ARCHES],
             "source": "bodhi",
         }
     releases = sorted(by_release.values(),
@@ -6560,7 +6865,7 @@ def _discover_fedora_releases_directory():
     releases = []
     for rel in sorted(found, key=int, reverse=True):
         arches = []
-        for arch in [FEDORA_REPO_ARCHES[a] for a in CANONICAL_ARCHES]:
+        for arch in [FEDORA_REPO_ARCHES[a] for a in FEDORA_ARCHES]:
             url = join_url(
                 fedora_repo_base(rel, "ga", arch),
                 "repodata/repomd.xml")
@@ -6935,13 +7240,14 @@ def rpm_family_candidates(adapter, suite, packages, arch, meta, flavors,
 
 class FedoraAdapter(DistroAdapter):
     name = "fedora"
-    arches = CANONICAL_ARCHES
+    arches = FEDORA_ARCHES
     streams = FEDORA_STREAMS
     flavors = FEDORA_FLAVORS
     flavor_notes = FEDORA_FLAVOR_NOTES
 
     def repo_arch(self, arch):
-        return FEDORA_REPO_ARCHES[canonical_arch(arch)]
+        arch = self.validate_arch(arch)
+        return FEDORA_REPO_ARCHES[arch]
 
     def split_suite(self, suite):
         m = re.match(r"^(\d+)-(default)$", str(suite or ""))
@@ -6989,7 +7295,7 @@ class FedoraAdapter(DistroAdapter):
             check_arches = [self.repo_arch(arch)]
         else:
             check_arches = [FEDORA_REPO_ARCHES[a]
-                            for a in CANONICAL_ARCHES]
+                            for a in FEDORA_ARCHES]
         ga_arch = None
         for repo_arch in check_arches:
             url = join_url(
@@ -7020,7 +7326,7 @@ class FedoraAdapter(DistroAdapter):
             "release": release,
             "name": f"F{release}",
             "state": "override",
-            "arches": [FEDORA_REPO_ARCHES[a] for a in CANONICAL_ARCHES],
+            "arches": [FEDORA_REPO_ARCHES[a] for a in FEDORA_ARCHES],
             "source": "override",
         }
 
@@ -7090,6 +7396,7 @@ class FedoraAdapter(DistroAdapter):
                      f"<kernel-release> (legacy IDs omit flavor)")
             id_release, id_stream, _id_flavor, id_arch, _id_token = \
                 parsed_id
+            self.validate_arch(id_arch)
             arch_args = parse_arch_args(getattr(args, "arch", None))
             if arch_args and arch_args[0] != id_arch:
                 fail(f"kernel id '{query_id}' is for arch {id_arch}, "
@@ -7152,7 +7459,7 @@ class FedoraAdapter(DistroAdapter):
 
     def load_index(self, data_dir, release, stream, arch, refresh=False):
         data_dir = Path(data_dir)
-        arch = canonical_arch(arch)
+        arch = self.validate_arch(arch)
         self.validate_stream(stream)
         entry = self._resolve_release(
             data_dir, release, refresh=refresh, strict=True,
@@ -7751,6 +8058,9 @@ def _rhel_repo_label(url, index, seen):
 
 def _rhel_repos_for_major(config, major, arch):
     arch = canonical_arch(arch)
+    if arch not in RHEL_FAMILY_ARCHES:
+        fail(f"architecture '{arch}' is not supported for RHEL-family "
+             f"repositories; supported: {', '.join(RHEL_FAMILY_ARCHES)}")
     repo_arch = RHEL_FAMILY_REPO_ARCHES[arch]
     if config.get("mode") == "repos":
         repos = []
@@ -7811,7 +8121,7 @@ def _discover_rhel_family_releases(distro):
     entries = []
     for major in RHEL_FAMILY_MAJORS:
         arches = []
-        for arch in CANONICAL_ARCHES:
+        for arch in RHEL_FAMILY_ARCHES:
             repo_arch = RHEL_FAMILY_REPO_ARCHES[arch]
             base = rhel_family_repo_base(
                 distro, major, "BaseOS", repo_arch)
@@ -7887,7 +8197,7 @@ def _discover_rhel_configured_releases(config):
     entries = []
     for major in majors:
         arches = []
-        for arch in CANONICAL_ARCHES:
+        for arch in RHEL_FAMILY_ARCHES:
             repos = _rhel_repos_for_major(config, major, arch)
             if not repos:
                 continue
@@ -8011,7 +8321,7 @@ RHEL_FAMILY_FLAVOR_NOTES = {
 
 class RhelFamilyAdapter(DistroAdapter):
     name = None
-    arches = CANONICAL_ARCHES
+    arches = RHEL_FAMILY_ARCHES
     streams = RHEL_FAMILY_STREAMS
     flavors = RHEL_FAMILY_FLAVORS
     flavor_notes = RHEL_FAMILY_FLAVOR_NOTES
@@ -8019,7 +8329,8 @@ class RhelFamilyAdapter(DistroAdapter):
     repo_root = None
 
     def repo_arch(self, arch):
-        return RHEL_FAMILY_REPO_ARCHES[canonical_arch(arch)]
+        arch = self.validate_arch(arch)
+        return RHEL_FAMILY_REPO_ARCHES[arch]
 
     def split_suite(self, suite):
         m = re.match(r"^(\d+)-(default)$", str(suite or ""))
@@ -8094,7 +8405,7 @@ class RhelFamilyAdapter(DistroAdapter):
                     "release": major,
                     "name": f"rhel{major}",
                     "arches": [RHEL_FAMILY_REPO_ARCHES[a]
-                               for a in CANONICAL_ARCHES],
+                               for a in RHEL_FAMILY_ARCHES],
                     "source": "rhel-repos",
                 }
             entries = load_rhel_configured_releases(
@@ -8126,7 +8437,7 @@ class RhelFamilyAdapter(DistroAdapter):
                 return entry
         if strict:
             arches = "/".join(RHEL_FAMILY_REPO_ARCHES[a]
-                              for a in CANONICAL_ARCHES)
+                              for a in RHEL_FAMILY_ARCHES)
             fail(f"{self.label} release '{major}' is not available: "
                  f"BaseOS repository missing for {arches}")
         return None
@@ -8203,6 +8514,7 @@ class RhelFamilyAdapter(DistroAdapter):
                      f"<arch>-<kernel-release> (legacy IDs omit flavor)")
             id_release, id_stream, _id_flavor, id_arch, _id_token = \
                 parsed_id
+            self.validate_arch(id_arch)
             arch_args = parse_arch_args(getattr(args, "arch", None))
             if arch_args and arch_args[0] != id_arch:
                 fail(f"kernel id '{query_id}' is for arch {id_arch}, "
@@ -8271,7 +8583,7 @@ class RhelFamilyAdapter(DistroAdapter):
 
     def load_index(self, data_dir, release, stream, arch, refresh=False):
         data_dir = Path(data_dir)
-        arch = canonical_arch(arch)
+        arch = self.validate_arch(arch)
         self.validate_stream(stream)
         config = self._config(require=self.name == "rhel")
         entry = self._release_entry(
@@ -8870,7 +9182,9 @@ def parse_canonical_kernel_id(distro_name, query_id, arches=CANONICAL_ARCHES):
 def _infer_arch_from_id(adapter, query_id):
     if not query_id:
         return None
-    for arch in adapter.arches:
+    arches = list(dict.fromkeys(list(adapter.arches) +
+                                list(CANONICAL_ARCHES)))
+    for arch in sorted(arches, key=len, reverse=True):
         if f"-{arch}-" in query_id or query_id.endswith(f"-{arch}"):
             return arch
     return None
@@ -10308,12 +10622,13 @@ def _clean_collect_kernels(plan, root, filters, catalog, allowed_names,
 
 def _deb_filename_arch(name):
     low = name.lower()
-    if "_arm64." in low:
-        return "arm64"
-    if "_amd64." in low:
-        return "amd64"
     if "_all." in low:
         return "all"
+    for arch in CANONICAL_ARCHES:
+        names = {arch, DEBIAN_REPO_ARCHES.get(arch),
+                 DEBIAN_ARCH_PROFILES.get(arch, {}).get("package_arch")}
+        if any(n and f"_{str(n).lower()}." in low for n in names):
+            return arch
     return None
 
 
@@ -10414,7 +10729,8 @@ def _clean_collect_images(plan, root, filters, data_dir):
                              cleanup_root=cleanup)
     boot = cache / "boot-images"
     if (boot.exists() or boot.is_symlink()) and \
-            (not arches or "arm64" in arches):
+            (not arches or bool(set(arches) & set(CANONICAL_ARCHES) -
+                                {"amd64"})):
         if _clean_older_ok(boot, filters["older_than"]):
             _clean_add_entry(plan, root, boot,
                              "derived boot-image cache")
@@ -11177,14 +11493,41 @@ def _cmd_list(args):
         for suite in suites:
             release, stream = adapter.split_suite(suite)
             for arch in arches:
+                if arch not in adapter.arches:
+                    if explicit_arches and (
+                            distro_args or release_args or suite_args):
+                        adapter.validate_arch(arch)
+                    print(f"warning: skipping {adapter.name} {suite} "
+                          f"{arch}: architecture '{arch}' is not "
+                          f"supported for {adapter.name}; supported: "
+                          f"{', '.join(adapter.arches)}",
+                          file=sys.stderr)
+                    continue
+                try:
+                    adapter.validate_arch(arch, release=release)
+                except HarnessError as e:
+                    if explicit_arches and (
+                            distro_args or release_args or suite_args):
+                        raise
+                    print(f"warning: skipping {adapter.name} {suite} "
+                          f"{arch}: {e}", file=sys.stderr)
+                    continue
                 try:
                     pkgs, meta = adapter.load_index(
                         data_dir, release, stream, arch,
                         refresh=args.refresh)
                 except HarnessError as e:
-                    if explicit_arches or explicit_rpm or \
+                    unavailable = any(
+                        marker in str(e) for marker in (
+                            "is not supported for", "is not available for",
+                            "no linux-image packages",
+                            "repository missing", "not published for"))
+                    if release_args or suite_args:
+                        raise
+                    if not unavailable and (
+                            explicit_rpm or
                             (suite in DEFAULT_SUITES and
-                             arch == "amd64"):
+                             arch == "amd64") or explicit_arches):
                         raise
                     print(f"warning: skipping {adapter.name} {suite} "
                           f"{arch}: {e}", file=sys.stderr)
@@ -12251,10 +12594,14 @@ def kernel_release_for_km(km):
                               if p.is_dir() and not p.is_symlink())
                 if len(dirs) == 1:
                     return dirs[0]
-        for pattern in ("boot/vmlinuz-*", "vmlinuz-*"):
+        for pattern in ("boot/vmlinuz-*", "boot/vmlinux-*",
+                        "vmlinuz-*", "vmlinux-*"):
             matches = sorted(root.glob(pattern))
             if len(matches) == 1:
-                return matches[0].name.split("vmlinuz-", 1)[-1]
+                name = matches[0].name
+                for prefix in ("vmlinuz-", "vmlinux-"):
+                    if name.startswith(prefix):
+                        return name[len(prefix):]
     return None
 
 
@@ -12467,13 +12814,36 @@ def label_module_entries(label_dir, recipe):
 ELF_ARCH_BY_MACHINE = {
     "x86_64": "amd64", "x86-64": "amd64", "amd64": "amd64",
     "aarch64": "arm64", "arm64": "arm64",
+    "riscv64": "riscv64",
+    "ppc64le": "ppc64le",
+    "s390x": "s390x",
+    "armhf": "armhf",
+    "i386": "i386",
 }
-HOST_LIB_TRIPLETS = {"amd64": "x86_64-linux-gnu", "arm64": "aarch64-linux-gnu"}
+ARCH_TRIPLETS = {
+    "amd64": "x86_64-linux-gnu",
+    "arm64": "aarch64-linux-gnu",
+    "riscv64": "riscv64-linux-gnu",
+    "ppc64le": "powerpc64le-linux-gnu",
+    "s390x": "s390x-linux-gnu",
+    "armhf": "arm-linux-gnueabihf",
+    "i386": "i686-linux-gnu",
+}
+HOST_LIB_TRIPLETS = dict(ARCH_TRIPLETS)
 HOST_TOOL_LOADERS = {
     "amd64": "ld-linux-x86-64.so.2",
     "arm64": "ld-linux-aarch64.so.1",
+    "riscv64": "ld-linux-riscv64-lp64d.so.1",
+    "ppc64le": "ld64.so.2",
+    "s390x": "ld64.so.1",
+    "armhf": "ld-linux-armhf.so.3",
+    "i386": "ld-linux.so.2",
 }
-KBUILD_SRCARCH = {"amd64": "x86", "arm64": "arm64"}
+KBUILD_SRCARCH = {
+    "amd64": "x86", "arm64": "arm64", "riscv64": "riscv",
+    "ppc64le": "powerpc", "s390x": "s390", "armhf": "arm",
+    "i386": "x86",
+}
 CROSS_TOOLCHAINS = {
     "arm64": {
         "prefix": "aarch64-linux-gnu-",
@@ -12482,9 +12852,89 @@ CROSS_TOOLCHAINS = {
             "gcc-aarch64-linux-gnu", "binutils-aarch64-linux-gnu",
             "libc6-dev-arm64-cross", "linux-libc-dev-arm64-cross",
         ],
+        "libc_packages": [
+            "libc6-dev-arm64-cross", "linux-libc-dev-arm64-cross",
+        ],
         "versioned_packages": [
             "gcc-{gcc_major}-aarch64-linux-gnu",
             "libgcc-{gcc_major}-dev-arm64-cross",
+        ],
+    },
+    "riscv64": {
+        "prefix": "riscv64-linux-gnu-",
+        "kbuild_arch": "riscv",
+        "packages": [
+            "gcc-riscv64-linux-gnu", "binutils-riscv64-linux-gnu",
+            "libc6-dev-riscv64-cross", "linux-libc-dev-riscv64-cross",
+        ],
+        "libc_packages": [
+            "libc6-dev-riscv64-cross", "linux-libc-dev-riscv64-cross",
+        ],
+        "versioned_packages": [
+            "gcc-{gcc_major}-riscv64-linux-gnu",
+            "libgcc-{gcc_major}-dev-riscv64-cross",
+        ],
+    },
+    "ppc64le": {
+        "prefix": "powerpc64le-linux-gnu-",
+        "kbuild_arch": "powerpc",
+        "packages": [
+            "gcc-powerpc64le-linux-gnu",
+            "binutils-powerpc64le-linux-gnu",
+            "libc6-dev-ppc64el-cross", "linux-libc-dev-ppc64el-cross",
+        ],
+        "libc_packages": [
+            "libc6-dev-ppc64el-cross", "linux-libc-dev-ppc64el-cross",
+        ],
+        "versioned_packages": [
+            "gcc-{gcc_major}-powerpc64le-linux-gnu",
+            "libgcc-{gcc_major}-dev-ppc64el-cross",
+        ],
+    },
+    "s390x": {
+        "prefix": "s390x-linux-gnu-",
+        "kbuild_arch": "s390",
+        "packages": [
+            "gcc-s390x-linux-gnu", "binutils-s390x-linux-gnu",
+            "libc6-dev-s390x-cross", "linux-libc-dev-s390x-cross",
+        ],
+        "libc_packages": [
+            "libc6-dev-s390x-cross", "linux-libc-dev-s390x-cross",
+        ],
+        "versioned_packages": [
+            "gcc-{gcc_major}-s390x-linux-gnu",
+            "libgcc-{gcc_major}-dev-s390x-cross",
+        ],
+    },
+    "armhf": {
+        "prefix": "arm-linux-gnueabihf-",
+        "kbuild_arch": "arm",
+        "packages": [
+            "gcc-arm-linux-gnueabihf",
+            "binutils-arm-linux-gnueabihf",
+            "libc6-dev-armhf-cross", "linux-libc-dev-armhf-cross",
+        ],
+        "libc_packages": [
+            "libc6-dev-armhf-cross", "linux-libc-dev-armhf-cross",
+        ],
+        "versioned_packages": [
+            "gcc-{gcc_major}-arm-linux-gnueabihf",
+            "libgcc-{gcc_major}-dev-armhf-cross",
+        ],
+    },
+    "i386": {
+        "prefix": "i686-linux-gnu-",
+        "kbuild_arch": "x86",
+        "packages": [
+            "gcc-i686-linux-gnu", "binutils-i686-linux-gnu",
+            "libc6-dev-i386-cross", "linux-libc-dev-i386-cross",
+        ],
+        "libc_packages": [
+            "libc6-dev-i386-cross", "linux-libc-dev-i386-cross",
+        ],
+        "versioned_packages": [
+            "gcc-{gcc_major}-i686-linux-gnu",
+            "libgcc-{gcc_major}-dev-i386-cross",
         ],
     },
 }
@@ -12496,12 +12946,24 @@ HOST_TOOL_CRITICAL_SOURCES = {
     "scripts/mod/mk_elfconfig": ["scripts/mod/mk_elfconfig.c"],
     "scripts/genksyms/genksyms": None,
     "scripts/kallsyms": ["scripts/kallsyms.c"],
+    "scripts/recordmcount": ["scripts/recordmcount.c"],
     "scripts/unifdef": ["scripts/unifdef.c"],
 }
 HOST_TOOL_IGNORED_REL = (
     "tools/objtool/objtool",
     "tools/bpf/resolve_btfids/resolve_btfids",
 )
+HOST_TOOL_EXTRA_LIBS = {
+    "scripts/gendwarfksyms/gendwarfksyms": ("-ldw", "-lelf", "-lz"),
+}
+HOST_TOOL_PACKAGE_HINTS = {
+    "scripts/gendwarfksyms/gendwarfksyms":
+        "libdw-dev, libelf development files and zlib1g-dev",
+}
+# Tools that only matter when the packaged config enables a feature.
+HOST_TOOL_CONFIG_REQUIRED = {
+    "scripts/gendwarfksyms/gendwarfksyms": "CONFIG_GENDWARFKSYMS",
+}
 
 
 def host_arch():
@@ -12997,9 +13459,10 @@ def resolve_toolchain(km):
         }
     spec = CROSS_TOOLCHAINS.get(kernel_arch)
     if spec is None:
+        crosses = ", ".join(sorted(CROSS_TOOLCHAINS))
         fail(f"cross-building {kernel_arch} kernels on a {host} host is "
-             f"not supported; supported builds: amd64 native and "
-             f"amd64 host -> arm64 cross")
+             f"not supported; supported builds: native on the host arch "
+             f"and cross targets {crosses}")
     prefix = spec["prefix"]
     return {
         "mode": "cross",
@@ -13058,8 +13521,7 @@ def preflight_toolchain(tc, which=None):
             for p in tc.get("versioned_packages") or []:
                 if gcc_major:
                     pkgs.append(p.format(gcc_major=gcc_major))
-            pkgs.extend(["libc6-dev-arm64-cross",
-                         "linux-libc-dev-arm64-cross"])
+            pkgs.extend(tc.get("libc_packages") or [])
         elif kind == "binutils":
             for p in tc.get("packages") or []:
                 if p.startswith("binutils-"):
@@ -13121,6 +13583,44 @@ def build_env(tc, stage="configure"):
         env["NM"] = tc["nm"]
         env["STRIP"] = tc["strip"]
         env["READELF"] = tc["readelf"]
+        # Kernel headers from some distributions hardcode versioned host
+        # and target compilers in their Makefiles, which ignores plain
+        # environment variables. Command-line variable assignments passed
+        # through MAKEFLAGS override those assignments (unlike -e, which
+        # changes make's implicit-rule behavior) and propagate to sub-makes.
+        overrides = [
+            ("CC", tc["cc"]),
+            ("LD", tc["ld"]),
+            ("AS", tc["as"]),
+            ("AR", tc["ar"]),
+            ("OBJCOPY", tc["objcopy"]),
+            ("OBJDUMP", tc["objdump"]),
+            ("NM", tc["nm"]),
+            ("STRIP", tc["strip"]),
+            ("READELF", tc["readelf"]),
+            ("HOSTCC", tc["host_cc"]),
+            ("HOSTLD", tc["host_cc"]),
+            ("HOSTAR", "ar"),
+            ("HOSTNM", "nm"),
+            ("HOSTOBJCOPY", "objcopy"),
+            ("HOSTOBJDUMP", "objdump"),
+            ("HOSTREADELF", "readelf"),
+            ("HOSTSTRIP", "strip"),
+            ("ARCH", tc["kbuild_arch"]),
+            ("CROSS_COMPILE", tc["cross_compile"]),
+        ]
+        if tc["kernel_arch"] == "ppc64le":
+            # GCC 12 places -fpatchable-function-entry nops before the
+            # ppc64 TOC setup prologue, which makes modules fault on init.
+            # Older kernels use ftrace mcount instead; patchable entries
+            # are not required for module loading or tests.
+            kcflags = (env.get("KCFLAGS") or "").strip()
+            env["KCFLAGS"] = (kcflags + " -fpatchable-function-entry=0"
+                              ).strip()
+            overrides.append(("KCFLAGS", env["KCFLAGS"]))
+        flags = (env.get("MAKEFLAGS") or "").strip()
+        assign = " ".join(f"{k}={v}" for k, v in overrides)
+        env["MAKEFLAGS"] = (flags + " " + assign).strip()
     toolchain_env = {
         k: env[k] for k in (
             "KERNEL_CC", "KERNEL_LD", "KERNEL_CROSS_COMPILE",
@@ -13926,8 +14426,38 @@ def _host_tool_include_dirs(obj, *extra):
     return dirs
 
 
+def _gendwarfksyms_sources(obj):
+    obj = Path(obj)
+    src_dir = obj / "scripts/gendwarfksyms"
+    mk = src_dir / "Makefile"
+    objs = []
+    if mk.is_file():
+        for line in mk.read_text().splitlines():
+            m = re.match(
+                r"^\s*gendwarfksyms-objs\s*(?:\+=|:=|=)\s*(.*)$", line)
+            if m:
+                objs.extend(m.group(1).split())
+    if not objs:
+        objs = ["gendwarfksyms.o", "cache.o", "die.o", "dwarf.o",
+                "kabi.o", "symbols.o", "types.o"]
+    srcs = [(Path("scripts/gendwarfksyms") /
+             Path(o).with_suffix(".c")).as_posix()
+            for o in objs if o.endswith(".o")]
+    missing = [s for s in srcs if not (obj / s).is_file()]
+    if missing:
+        return None, "missing source " + ", ".join(missing)
+    return srcs, None
+
+
 def _host_tool_source_plan(obj, key):
     obj = Path(obj)
+    if key == "scripts/gendwarfksyms/gendwarfksyms":
+        srcs, err = _gendwarfksyms_sources(obj)
+        if srcs:
+            return (srcs,
+                    _host_tool_include_dirs(
+                        obj, obj / "scripts/gendwarfksyms"), None)
+        return None, [], err
     if key == "scripts/mod/modpost":
         srcs, err = _modpost_sources(obj)
         if srcs:
@@ -13958,7 +14488,8 @@ def _host_tool_source_plan(obj, key):
     return None, [], "not a required host tool for external module build"
 
 
-def _compile_host_tool(obj, sources, include_dirs, output, host_cc, log=None):
+def _compile_host_tool(obj, sources, include_dirs, output, host_cc, log=None,
+                       libs=()):
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.parent / f".{output.name}.harness-tmp-{os.getpid()}"
@@ -13968,6 +14499,7 @@ def _compile_host_tool(obj, sources, include_dirs, output, host_cc, log=None):
         cmd.extend(["-I", str(inc)])
     cmd.extend(["-o", str(tmp)])
     cmd.extend(str(Path(obj) / s) for s in sources)
+    cmd.extend(libs)
     p = subprocess.run(cmd, cwd=str(obj), stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, text=True)
     if log is not None:
@@ -13980,6 +14512,72 @@ def _compile_host_tool(obj, sources, include_dirs, output, host_cc, log=None):
         fail(f"failed to rebuild host tool {output} with {host_cc}: "
              f"{' '.join(cmd)}\n{(p.stdout or '').strip()[-2000:]}")
     return tmp
+
+
+def _elf_class_data_from_ident(ident):
+    if len(ident) < 6 or ident[:4] != b"\x7fELF":
+        return None
+    if ident[4] not in (1, 2) or ident[5] not in (1, 2):
+        return None
+    return ident[4], ident[5]
+
+
+def _host_elf_class_data():
+    try:
+        with open("/proc/self/exe", "rb") as f:
+            ident = f.read(6)
+        got = _elf_class_data_from_ident(ident)
+        if got:
+            return got
+    except OSError:
+        pass
+    cls = 2 if struct.calcsize("P") == 8 else 1
+    data = 1 if sys.byteorder == "little" else 2
+    return cls, data
+
+
+def refresh_elfconfig_header(obj, kernel_arch, log=None):
+    mod_dir = Path(obj) / "scripts/mod"
+    header = mod_dir / "elfconfig.h"
+    if not mod_dir.is_dir():
+        return None
+    target = None
+    empty = mod_dir / "empty.o"
+    if empty.is_file():
+        try:
+            target = _elf_class_data_from_ident(empty.read_bytes()[:6])
+        except OSError:
+            target = None
+    if target is None:
+        cls = 1 if kernel_arch in ("armhf", "i386") else 2
+        data = 2 if kernel_arch == "s390x" else 1
+        target = (cls, data)
+    host_cls, host_data = _host_elf_class_data()
+    names_cls = {1: "ELFCLASS32", 2: "ELFCLASS64"}
+    names_data = {1: "ELFDATA2LSB", 2: "ELFDATA2MSB"}
+    text = (
+        f"#define KERNEL_ELFCLASS {names_cls[target[0]]}\n"
+        f"#define KERNEL_ELFDATA {names_data[target[1]]}\n"
+        f"#define HOST_ELFCLASS {names_cls[host_cls]}\n"
+        f"#define HOST_ELFDATA {names_data[host_data]}\n"
+    )
+    old = header.read_text() if header.is_file() else None
+    if old != text:
+        header.write_text(text)
+        if log is not None:
+            with open(log, "ab") as f:
+                f.write(b"\n# refreshed scripts/mod/elfconfig.h for "
+                        b"host kbuild tool rebuild\n" + text.encode())
+        return {"path": str(header), "kernel_class": names_cls[target[0]],
+                "kernel_data": names_data[target[1]],
+                "host_class": names_cls[host_cls],
+                "host_data": names_data[host_data],
+                "rewritten": True}
+    return {"path": str(header), "kernel_class": names_cls[target[0]],
+            "kernel_data": names_data[target[1]],
+            "host_class": names_cls[host_cls],
+            "host_data": names_data[host_data],
+            "rewritten": False}
 
 
 def prepare_host_tools(km, inputs, toolchain, log=None):
@@ -14022,6 +14620,8 @@ def prepare_host_tools(km, inputs, toolchain, log=None):
     }
     if not wrong:
         return meta
+    meta["elfconfig"] = refresh_elfconfig_header(
+        obj, kernel_arch, log=log)
     plans = []
     missing_critical = []
     for item in wrong:
@@ -14041,10 +14641,20 @@ def prepare_host_tools(km, inputs, toolchain, log=None):
         if sources:
             entry["action"] = "rebuild with host compiler"
             entry["sources"] = sources
+            libs = list(HOST_TOOL_EXTRA_LIBS.get(key) or ())
+            if libs:
+                entry["libs"] = libs
             meta["wrong_arch"].append(entry)
-            plans.append((Path(item["path"]), sources, incs))
+            plans.append((Path(item["path"]), sources, incs, libs, key))
             continue
-        if key in HOST_TOOL_CRITICAL_SOURCES:
+        config_required = False
+        cfg_symbol = HOST_TOOL_CONFIG_REQUIRED.get(key)
+        if cfg_symbol:
+            cfg = Path(inputs["linux_obj"]) / ".config"
+            cfg_text = cfg.read_text() if cfg.is_file() else ""
+            config_required = bool(re.search(
+                rf"^{re.escape(cfg_symbol)}=y$", cfg_text, re.M))
+        if key in HOST_TOOL_CRITICAL_SOURCES or config_required:
             entry["action"] = "cannot rebuild"
             entry["reason"] = err
             meta["wrong_arch"].append(entry)
@@ -14072,10 +14682,17 @@ def prepare_host_tools(km, inputs, toolchain, log=None):
              f"tools, or build on an {kernel_arch} host")
     compiled = []
     try:
-        for real, sources, incs in plans:
-            tmp = _compile_host_tool(
-                obj, sources, incs, real,
-                toolchain.get("host_cc") or "gcc", log=log)
+        for real, sources, incs, libs, key in plans:
+            try:
+                tmp = _compile_host_tool(
+                    obj, sources, incs, real,
+                    toolchain.get("host_cc") or "gcc", log=log, libs=libs)
+            except HarnessError as e:
+                hint = HOST_TOOL_PACKAGE_HINTS.get(key)
+                if hint:
+                    fail(f"{e}\ninstall host development packages for "
+                         f"{real.name}: {hint}")
+                raise
             compiled.append((tmp, real, sources))
     except BaseException:
         for tmp, _real, _srcs in compiled:
@@ -14515,6 +15132,56 @@ ARCH_ROOTFS_PROFILES = {
         "console": "ttyAMA0",
         "tty_device": ("dev/ttyAMA0", stat.S_IFCHR | 0o600, 204, 64),
     },
+    "riscv64": {
+        "triplet": "riscv64-linux-gnu",
+        "lib_dirs": ("lib/riscv64-linux-gnu",
+                     "usr/lib/riscv64-linux-gnu"),
+        "loader_name": "ld-linux-riscv64-lp64d.so.1",
+        "loader_dir": "lib",
+        "cache_subdir": "riscv64",
+        "console": "ttyS0",
+        "tty_device": ("dev/ttyS0", stat.S_IFCHR | 0o600, 4, 64),
+    },
+    "ppc64le": {
+        "triplet": "powerpc64le-linux-gnu",
+        "lib_dirs": ("lib/powerpc64le-linux-gnu",
+                     "usr/lib/powerpc64le-linux-gnu"),
+        "loader_name": "ld64.so.2",
+        "loader_dir": "lib64",
+        "cache_subdir": "ppc64le",
+        "console": "hvc0",
+        "tty_device": ("dev/hvc0", stat.S_IFCHR | 0o600, 229, 0),
+    },
+    "s390x": {
+        "triplet": "s390x-linux-gnu",
+        "lib_dirs": ("lib/s390x-linux-gnu",
+                     "usr/lib/s390x-linux-gnu"),
+        "loader_name": "ld64.so.1",
+        "loader_dir": "lib",
+        "cache_subdir": "s390x",
+        "console": "ttyS0",
+        "tty_device": ("dev/ttyS0", stat.S_IFCHR | 0o600, 4, 64),
+    },
+    "armhf": {
+        "triplet": "arm-linux-gnueabihf",
+        "lib_dirs": ("lib/arm-linux-gnueabihf",
+                     "usr/lib/arm-linux-gnueabihf"),
+        "loader_name": "ld-linux-armhf.so.3",
+        "loader_dir": "lib",
+        "cache_subdir": "armhf",
+        "console": "ttyAMA0",
+        "tty_device": ("dev/ttyAMA0", stat.S_IFCHR | 0o600, 204, 64),
+    },
+    "i386": {
+        "triplet": "i686-linux-gnu",
+        "lib_dirs": ("lib/i386-linux-gnu",
+                     "usr/lib/i386-linux-gnu"),
+        "loader_name": "ld-linux.so.2",
+        "loader_dir": "lib",
+        "cache_subdir": "i386",
+        "console": "ttyS0",
+        "tty_device": ("dev/ttyS0", stat.S_IFCHR | 0o600, 4, 64),
+    },
 }
 
 QEMU_ARCH_PROFILES = {
@@ -14522,6 +15189,7 @@ QEMU_ARCH_PROFILES = {
         "binary": "qemu-system-x86_64",
         "package_hint": "qemu-system-x86",
         "console": "ttyS0",
+        "console_arg": "ttyS0,115200",
         "default_test_timeout": 60,
         "default_run_timeout": 120,
         "default_shell_timeout": 60,
@@ -14530,9 +15198,81 @@ QEMU_ARCH_PROFILES = {
         "binary": "qemu-system-aarch64",
         "package_hint": "qemu-system-arm (provides qemu-system-aarch64)",
         "console": "ttyAMA0",
+        "console_arg": "ttyAMA0,115200",
         "default_test_timeout": 300,
         "default_run_timeout": 480,
         "default_shell_timeout": 300,
+    },
+    "riscv64": {
+        "binary": "qemu-system-riscv64",
+        "package_hint": "qemu-system-misc (provides qemu-system-riscv64)",
+        "machine": "virt",
+        "accel": "tcg",
+        "cpu": "rv64",
+        "console": "ttyS0",
+        "console_arg": "ttyS0,115200",
+        "net_device": "virtio-net-pci",
+        "firmware_package_hint": "opensbi",
+        "firmware_paths": (
+            "/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin",
+            "/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin",
+            "/usr/lib/qemu/opensbi-riscv64-generic-fw_dynamic.bin",
+        ),
+        "default_test_timeout": 300,
+        "default_run_timeout": 480,
+        "default_shell_timeout": 300,
+    },
+    "ppc64le": {
+        "binary": "qemu-system-ppc64",
+        "package_hint": "qemu-system-ppc (provides qemu-system-ppc64)",
+        "machine": "pseries",
+        "accel": "tcg",
+        "cpu": "power9",
+        "console": "hvc0",
+        "console_arg": "hvc0",
+        "net_device": "virtio-net-pci",
+        "default_test_timeout": 300,
+        "default_run_timeout": 480,
+        "default_shell_timeout": 300,
+    },
+    "s390x": {
+        "binary": "qemu-system-s390x",
+        "package_hint": "qemu-system-misc (provides qemu-system-s390x)",
+        "machine": "s390-ccw-virtio",
+        "accel": "tcg",
+        "cpu": "qemu",
+        "console": "ttyS0",
+        "console_arg": "ttyS0,115200",
+        "net_device": "virtio-net-ccw",
+        "share_style": "ccw",
+        "default_test_timeout": 300,
+        "default_run_timeout": 480,
+        "default_shell_timeout": 300,
+    },
+    "armhf": {
+        "binary": "qemu-system-arm",
+        "package_hint": "qemu-system-arm (provides qemu-system-arm)",
+        "machine": "virt",
+        "accel": "tcg",
+        "cpu": "cortex-a15",
+        "console": "ttyAMA0",
+        "console_arg": "ttyAMA0,115200",
+        "net_device": "virtio-net-pci",
+        "default_test_timeout": 300,
+        "default_run_timeout": 480,
+        "default_shell_timeout": 300,
+    },
+    "i386": {
+        "binary": "qemu-system-i386",
+        "package_hint": "qemu-system-x86 (provides qemu-system-i386)",
+        "accel": "tcg",
+        "cpu": "qemu32",
+        "console": "ttyS0",
+        "console_arg": "ttyS0,115200",
+        "net_device": "virtio-net-pci",
+        "default_test_timeout": 180,
+        "default_run_timeout": 300,
+        "default_shell_timeout": 180,
     },
 }
 
@@ -14612,7 +15352,7 @@ def rootfs_dirs_for_arch(arch):
     ]
     prof = rootfs_profile(arch)
     dirs.extend(prof["lib_dirs"])
-    if arch == "arm64":
+    if arch != "amd64" and prof["loader_dir"] not in dirs:
         dirs.append(prof["loader_dir"])
     return dirs
 
@@ -14647,8 +15387,8 @@ def rc_s_for_arch(arch):
         return RC_S
     triplet = rootfs_profile(arch)["triplet"]
     rc = RC_S.replace("x86_64-linux-gnu", triplet)
-    # Static arm64 dropbear may be built key-only (no crypt() in the cross
-    # sysroot); dropbear then rejects the password-only -s/-g options.
+    # Static non-amd64 dropbear may be built key-only (no crypt() in a
+    # cross sysroot); dropbear then rejects the password-only -s/-g options.
     rc = rc.replace("/usr/sbin/dropbear -R -s -g -p 22",
                     "/usr/sbin/dropbear -R -p 22")
     return rc
@@ -14656,20 +15396,23 @@ def rc_s_for_arch(arch):
 
 def arch_toolchain_commands(arch):
     arch = canonical_arch(arch)
-    if arch == "amd64":
-        return {name: name for name in (
-            "gcc", "as", "ld", "ar", "objcopy", "objdump", "nm",
-            "strip", "readelf")}
-    prefix = "aarch64-linux-gnu-"
-    return {name: prefix + name for name in (
-        "gcc", "as", "ld", "ar", "objcopy", "objdump", "nm",
-        "strip", "readelf")}
+    names = ("gcc", "as", "ld", "ar", "objcopy", "objdump", "nm",
+             "strip", "readelf")
+    if arch == host_arch():
+        return {name: name for name in names}
+    spec = CROSS_TOOLCHAINS.get(arch)
+    if spec is None:
+        fail(f"no cross-toolchain profile for architecture '{arch}'; "
+             f"supported cross targets: "
+             f"{', '.join(sorted(CROSS_TOOLCHAINS))}")
+    prefix = spec["prefix"]
+    return {name: prefix + name for name in names}
 
 
 def preflight_arch_cc(arch, purpose="static guest helper"):
     arch = canonical_arch(arch)
     tools = arch_toolchain_commands(arch)
-    if arch == "amd64":
+    if arch == host_arch():
         if shutil.which(tools["gcc"]) is None:
             fail(f"missing host C compiler '{tools['gcc']}' for {purpose}; "
                  f"install gcc (the harness does not install packages "
@@ -14678,15 +15421,14 @@ def preflight_arch_cc(arch, purpose="static guest helper"):
     missing = [tools[name] for name in
                ("gcc", "as", "ld", "ar") if shutil.which(tools[name]) is None]
     if missing:
+        spec = CROSS_TOOLCHAINS.get(arch) or {}
         gcc_major = _host_gcc_major()
-        pkgs = ["gcc-aarch64-linux-gnu",
-                "binutils-aarch64-linux-gnu",
-                "libc6-dev-arm64-cross",
-                "linux-libc-dev-arm64-cross"]
+        pkgs = list(spec.get("packages") or [])
         if gcc_major:
-            pkgs[1:1] = [f"gcc-{gcc_major}-aarch64-linux-gnu",
-                         f"libgcc-{gcc_major}-dev-arm64-cross"]
-        fail(f"missing arm64 cross-toolchain prerequisite(s) on "
+            versioned = [p.format(gcc_major=gcc_major)
+                         for p in spec.get("versioned_packages") or []]
+            pkgs[1:1] = versioned
+        fail(f"missing {arch} cross-toolchain prerequisite(s) on "
              f"{host_arch()} host for {purpose}: {', '.join(missing)}; "
              f"install Debian/Ubuntu packages: {' '.join(pkgs)} (the "
              f"harness does not install packages automatically)")
@@ -15141,7 +15883,7 @@ def build_dropbear(data_dir, arch="amd64"):
             "--disable-wtmp", "--disable-wtmpx", "--disable-loginfunc",
             "--disable-pututline", "--disable-pututxline",
         ]
-        if arch != "amd64":
+        if arch != host_arch():
             env["CC"] = tools["gcc"]
             env["AR"] = tools["ar"]
             ranlib = shutil.which(tools["ar"].replace("-ar", "-ranlib"))
@@ -15171,8 +15913,8 @@ def build_dropbear(data_dir, arch="amd64"):
         verify_elf_arch(src / "dropbear", arch, "built dropbear")
         shutil.copy2(src / "dropbear", out)
         out.chmod(0o755)
-        strip_bin = tools["strip"] if arch == "amd64" else \
-            (shutil.which(tools["strip"]) if tools.get("strip") else None)
+        strip_bin = shutil.which(tools["strip"]) if tools.get("strip") \
+            else None
         if strip_bin:
             subprocess.run([strip_bin, str(out)], check=False)
     finally:
@@ -15182,9 +15924,7 @@ def build_dropbear(data_dir, arch="amd64"):
 
 
 def host_triplet_for_dropbear():
-    arch = host_arch()
-    return {"amd64": "x86_64-linux-gnu",
-            "arm64": "aarch64-linux-gnu"}.get(arch, "x86_64-linux-gnu")
+    return ARCH_TRIPLETS[host_arch()]
 
 
 def tail_text(text, n=40):
@@ -15216,9 +15956,9 @@ def prepare_qga(data_dir, arch="amd64"):
     root = cache / "qga" / "root"
     if (root / "usr" / "sbin" / "qemu-ga").exists():
         return root
-    if arch == "arm64":
-        print("note: arm64 qemu-guest-agent runtime is deferred; "
-              "guests boot and run without QGA", file=sys.stderr)
+    if arch != "amd64":
+        print(f"note: {arch} qemu-guest-agent runtime is deferred; "
+              f"guests boot and run without QGA", file=sys.stderr)
         return None
     suite, pkg = get_package_any(data_dir, "qemu-guest-agent", arch=arch)
     if pkg is None:
@@ -15308,7 +16048,7 @@ def build_base_rootfs(data_dir, arch="amd64"):
     stamp_path = cache / "rootfs.stamp"
     busybox = build_busybox(data_dir, arch)
     dropbear = build_dropbear(data_dir, arch)
-    qga_root = None if arch == "arm64" else prepare_qga(data_dir, arch)
+    qga_root = None if arch != "amd64" else prepare_qga(data_dir, arch)
     qga_digest = tree_digest(qga_root) if qga_root else "no-qga"
     text_hash = hashlib.sha256("".join((
         INITTAB_BASE, inittab_shell_for_arch(arch), PASSWD, GROUP,
@@ -15333,9 +16073,9 @@ def build_base_rootfs(data_dir, arch="amd64"):
             return root
 
     print(f"building guest base rootfs ({arch}) ...", file=sys.stderr)
-    if arch == "arm64":
-        print("note: arm64 qemu-guest-agent runtime is deferred; "
-              "guests boot and run without QGA", file=sys.stderr)
+    if arch != "amd64":
+        print(f"note: {arch} qemu-guest-agent runtime is deferred; "
+              f"guests boot and run without QGA", file=sys.stderr)
     if root.exists():
         shutil.rmtree(root)
     root.mkdir(parents=True)
@@ -15711,9 +16451,17 @@ MODULE_METADATA_BASENAMES = ("modules.builtin", "modules.builtin.modinfo")
 NINE_P_MODULES = ("9p", "9pnet", "9pnet_virtio")
 
 
-def normalize_boot_requested(extra_modules=None, requested_modules=None):
+def guest_modules_for_arch(arch="amd64"):
+    arch = canonical_arch(arch)
+    if arch == "s390x":
+        return list(GUEST_MODULES_S390X)
+    return list(GUEST_MODULES)
+
+
+def normalize_boot_requested(extra_modules=None, requested_modules=None,
+                             arch="amd64"):
     names = []
-    base = list(GUEST_MODULES if requested_modules is None
+    base = list(guest_modules_for_arch(arch) if requested_modules is None
                 else requested_modules)
     for entry in list(base) + list(extra_modules or []):
         for part in re.split(r"[,\s]+", str(entry)):
@@ -15955,7 +16703,8 @@ def ensure_boot_modules(data_dir, km, extra_modules=None,
                         requested_modules=None):
     data_dir = Path(data_dir)
     arch = _kernel_arch(km)
-    requested = normalize_boot_requested(extra_modules, requested_modules)
+    requested = normalize_boot_requested(
+        extra_modules, requested_modules, arch=arch)
     cache_root = data_dir / "kernels" / km["id"] / "boot-modules"
     manifest = cache_root / "manifest.json"
     if boot_module_cache_reusable(cache_root, manifest, km, arch, requested):
@@ -16450,8 +17199,8 @@ def cmd_userland(args):
         return
     if host_arch() != "amd64":
         fail(f"userland export is currently implemented for amd64 hosts "
-             f"only (host arch {host_arch()}); arm64 userland cross-export "
-             f"is deferred")
+             f"only (host arch {host_arch()}); non-amd64 userland "
+             f"cross-export is deferred")
     preflight_recipe_requires(recipe, include_userland=True)
     source = recipe_source(recipe)
     if source["kind"] == "local":
@@ -16610,31 +17359,60 @@ def qemu_profile(arch):
     return QEMU_ARCH_PROFILES[canonical_arch(arch)]
 
 
+def qemu_firmware_path(arch):
+    prof = qemu_profile(arch)
+    for path in prof.get("firmware_paths") or ():
+        p = Path(path)
+        if p.is_file():
+            return p
+    return None
+
+
 def qemu_arch_args(arch):
     arch = canonical_arch(arch)
     prof = qemu_profile(arch)
     if arch == "amd64":
         return [prof["binary"], "-accel", "kvm", "-cpu", "host"]
-    accel = ("kvm" if host_arch() == "arm64" and
-             Path("/dev/kvm").exists() else "tcg")
-    return [prof["binary"], "-machine", "virt", "-accel", accel,
-            "-cpu", "max"]
+    if arch == "arm64":
+        accel = ("kvm" if host_arch() == "arm64" and
+                 Path("/dev/kvm").exists() else "tcg")
+        return [prof["binary"], "-machine", "virt", "-accel", accel,
+                "-cpu", "max"]
+    if arch == "i386":
+        if host_arch() == "amd64" and Path("/dev/kvm").exists():
+            return [prof["binary"], "-accel", "kvm", "-cpu", "host"]
+        return [prof["binary"], "-accel", prof["accel"],
+                "-cpu", prof["cpu"]]
+    args = [prof["binary"], "-machine", prof["machine"],
+            "-accel", prof["accel"], "-cpu", prof["cpu"]]
+    if prof.get("firmware_paths"):
+        fw = qemu_firmware_path(arch)
+        if fw is not None:
+            args += ["-bios", str(fw)]
+    return args
 
 
 def preflight_qemu(arch):
     arch = canonical_arch(arch)
     prof = qemu_profile(arch)
-    if shutil.which(prof["binary"]) is not None:
-        return
-    if arch == "arm64":
-        fail(f"missing arm64 QEMU prerequisite: '{prof['binary']}' not "
+    if shutil.which(prof["binary"]) is None:
+        if arch == "amd64":
+            fail(f"missing QEMU prerequisite: '{prof['binary']}' not "
+                 f"found on PATH; install Debian/Ubuntu package "
+                 f"{prof['package_hint']} or an equivalent package (the "
+                 f"harness does not install packages automatically)")
+        fail(f"missing {arch} QEMU prerequisite: '{prof['binary']}' not "
              f"found on PATH; install Debian/Ubuntu package "
-             f"{prof['package_hint']} or an equivalent qemu-system-aarch64 "
-             f"(the harness does not install packages automatically)")
-    fail(f"missing QEMU prerequisite: '{prof['binary']}' not found on "
-         f"PATH; install Debian/Ubuntu package {prof['package_hint']} or "
-         f"an equivalent package (the harness does not install packages "
-         f"automatically)")
+             f"{prof['package_hint']} or an equivalent "
+             f"{prof['binary']} (the harness does not install packages "
+             f"automatically)")
+    paths = prof.get("firmware_paths") or ()
+    if paths and qemu_firmware_path(arch) is None:
+        hint = prof.get("firmware_package_hint") or "firmware"
+        fail(f"missing {arch} QEMU firmware prerequisite: OpenSBI dynamic "
+             f"firmware not found (checked {', '.join(paths)}); install "
+             f"Debian/Ubuntu package {hint} or qemu-system-misc (the "
+             f"harness does not install packages automatically)")
 
 
 def effective_qemu_timeout(arch, mode, explicit):
@@ -16646,6 +17424,29 @@ def effective_qemu_timeout(arch, mode, explicit):
 
 def qemu_console_for_arch(arch):
     return qemu_profile(arch)["console"]
+
+
+def qemu_console_spec(arch):
+    prof = qemu_profile(arch)
+    return prof.get("console_arg") or f"{prof['console']},115200"
+
+
+def qemu_net_device_args(arch):
+    prof = qemu_profile(arch)
+    dev = prof.get("net_device") or "virtio-net-pci"
+    return ["-device", f"{dev},netdev=n0"]
+
+
+def qemu_qga_device_args(arch, qga_sock):
+    if arch not in ("amd64", "arm64"):
+        return []
+    return [
+        "-chardev",
+        f"socket,id=qga0,path={qga_sock},server=on,wait=off",
+        "-device", "virtio-serial-pci",
+        "-device", "virtserialport,chardev=qga0,"
+        "name=org.qemu.guest_agent.0",
+    ]
 
 
 def is_arm64_image(data):
@@ -16790,6 +17591,68 @@ def normalize_arm64_kernel_image_bytes(data, label):
     return current, steps, detected
 
 
+ARCH_IMAGE_PROFILES = {
+    "amd64": {"mode": "direct"},
+    "arm64": {"mode": "normalize-arm64"},
+    "riscv64": {
+        "mode": "direct",
+        "formats": ("pe-riscv64", "elf-riscv64", "riscv-image"),
+        "description": "RISC-V PE/EFI or ELF/raw Image",
+    },
+    "ppc64le": {
+        "mode": "direct",
+        "formats": ("elf-ppc64le",),
+        "description": "powerpc64le ELF vmlinux",
+    },
+    "s390x": {
+        "mode": "direct",
+        "formats": ("s390-image", "elf-s390x"),
+        "description": "s390 ELF/image vmlinuz",
+    },
+    "armhf": {
+        "mode": "direct",
+        "formats": ("arm-zImage", "arm-image", "elf-armhf"),
+        "description": "32-bit ARM zImage/Image/ELF",
+    },
+    "i386": {
+        "mode": "direct",
+        "formats": ("bzImage", "elf-i386"),
+        "description": "x86 bzImage",
+    },
+}
+
+
+def normalize_kernel_image_bytes(arch, data, label):
+    """Return (bytes, steps, detected_format) for the kernel arch image.
+
+    amd64/arm64 keep their existing direct/normalization behavior; the
+    other arches boot raw/ELF/PE images directly in QEMU and are only
+    unwrapped when an outer compression container is present.
+    """
+    arch = canonical_arch(arch)
+    if arch == "arm64":
+        return normalize_arm64_kernel_image_bytes(data, label)
+    prof = ARCH_IMAGE_PROFILES[arch]
+    if prof["mode"] == "direct":
+        steps = []
+        current = data
+        for _depth in range(4):
+            comp = _detect_image_compression(current)
+            if comp is None:
+                break
+            steps.append({"format": "compressed-image",
+                          "compression": comp})
+            current = _decompress_image_payload(current, comp, label)
+        detected = _detect_vmlinuz_format_bytes(current)
+        allowed = prof.get("formats") or ()
+        if allowed and detected not in allowed:
+            fail(f"unsupported {arch} kernel image format for {label}: "
+                 f"detected {detected}, expected "
+                 f"{prof.get('description') or ', '.join(allowed)}")
+        return current, steps, detected
+    fail(f"unsupported kernel image profile for {arch}")
+
+
 def _boot_image_safe_name(km):
     base = (Path(km["_kernel_dir"]).name if km.get("_kernel_dir")
             else km["id"])
@@ -16807,9 +17670,9 @@ def kernel_boot_image(data_dir, km, arch=None):
     if arch == "amd64":
         return str(vmlinuz), None
     data = vmlinuz.read_bytes()
-    label = f"arm64 kernel {km['id']} ({vmlinuz})"
-    extracted, steps, detected = normalize_arm64_kernel_image_bytes(
-        data, label)
+    label = f"{arch} kernel {km['id']} ({vmlinuz})"
+    extracted, steps, detected = normalize_kernel_image_bytes(
+        arch, data, label)
     metadata = {
         "schema": 1,
         "kernel": km["id"],
@@ -16820,12 +17683,13 @@ def kernel_boot_image(data_dir, km, arch=None):
         "detected_format": detected,
         "normalization_steps": steps,
         "normalized": bool(extracted != data),
-        "arm64_magic_offset": ARM64_IMAGE_MAGIC_OFFSET,
-        "arm64_magic": ARM64_IMAGE_MAGIC.decode("ascii"),
         "output_size": len(extracted),
         "output_sha256": hashlib.sha256(extracted).hexdigest(),
         "recorded_at": int(time.time()),
     }
+    if arch == "arm64":
+        metadata["arm64_magic_offset"] = ARM64_IMAGE_MAGIC_OFFSET
+        metadata["arm64_magic"] = ARM64_IMAGE_MAGIC.decode("ascii")
     out_dir = Path(data_dir) / "cache" / "boot-images"
     out_dir.mkdir(parents=True, exist_ok=True)
     safe = _boot_image_safe_name(km)
@@ -16833,7 +17697,7 @@ def kernel_boot_image(data_dir, km, arch=None):
         image_path = out_dir / f"{safe}.img"
         out_sha = metadata["output_sha256"]
         if not image_path.exists() or sha256_file(image_path) != out_sha:
-            print(f"normalizing arm64 kernel image for {km['id']} "
+            print(f"normalizing {arch} kernel image for {km['id']} "
                   f"({detected}) ...", file=sys.stderr)
             atomic_write_bytes(image_path, extracted)
             image_path.chmod(0o644)
@@ -16846,19 +17710,25 @@ def kernel_boot_image(data_dir, km, arch=None):
     metadata["metadata_path"] = str(metadata_path)
     return boot_path, metadata
 
-
 def qemu_append(mode, loglevel, extra=None, arch="amd64"):
-    console = qemu_console_for_arch(arch)
-    cmdline = (f"console={console},115200 rdinit=/init panic=-1 "
+    console = qemu_console_spec(arch)
+    cmdline = (f"console={console} rdinit=/init panic=-1 "
                f"loglevel={loglevel} hb_mode={mode} net.ifnames=0")
     if extra:
         cmdline += " " + " ".join(extra)
     return cmdline
 
 
-def qemu_share_args(share, share_ok):
+def qemu_share_args(share, share_ok, arch="amd64"):
     if not share_ok:
         return []
+    prof = qemu_profile(arch)
+    if prof.get("share_style") == "ccw":
+        return [
+            "-fsdev",
+            f"local,id=hostshare,path={share},security_model=none",
+            "-device", "virtio-9p-ccw,fsdev=hostshare,mount_tag=host",
+        ]
     return [
         "-virtfs",
         f"local,path={share},mount_tag=host,security_model=none,"
@@ -17040,6 +17910,13 @@ def detect_userland_export_arch(root):
                       ("amd64", "lib64/ld-linux-x86-64.so.2"),
                       ("amd64", "lib/x86_64-linux-gnu")):
         if (root / rel).exists():
+            return arch
+    for arch in ("riscv64", "ppc64le", "s390x", "armhf", "i386"):
+        prof = rootfs_profile(arch)
+        rels = [f"{prof['loader_dir']}/{prof['loader_name']}"] + [
+            f"{d}/{prof['loader_name']}" for d in prof["lib_dirs"]]
+        rels.extend(prof["lib_dirs"])
+        if any((root / rel).exists() for rel in rels):
             return arch
     bin_dir = root / "bin"
     candidates = []
@@ -17271,13 +18148,9 @@ def cmd_shell(args):
         "-display", "none", "-monitor", "none", "-no-reboot",
         "-netdev",
         f"user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:22",
-        "-device", "virtio-net-pci,netdev=n0",
-        *qemu_share_args(share, share_ok),
-        "-chardev",
-        f"socket,id=qga0,path={qga_sock},server=on,wait=off",
-        "-device", "virtio-serial-pci",
-        "-device", "virtserialport,chardev=qga0,"
-        "name=org.qemu.guest_agent.0",
+        *qemu_net_device_args(arch),
+        *qemu_share_args(share, share_ok, arch=arch),
+        *qemu_qga_device_args(arch, qga_sock),
         "-qmp", f"unix:{qmp_sock},server=on,wait=off",
     ]
     logs = data_dir / "logs"
@@ -17451,8 +18324,8 @@ def cmd_run(args):
         "-display", "none", "-serial", "stdio", "-monitor", "none",
         "-no-reboot",
         "-netdev", "user,id=n0,restrict=on",
-        "-device", "virtio-net-pci,netdev=n0",
-        *qemu_share_args(share, share_ok),
+        *qemu_net_device_args(arch),
+        *qemu_share_args(share, share_ok, arch=arch),
     ]
     logs = data_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
@@ -17761,11 +18634,11 @@ def cmd_test(args):
     if not expect:
         die("expected housekeeping CPU set is empty")
 
-    console = qemu_console_for_arch(arch)
+    console = qemu_console_spec(arch)
     items = recipe_test_cmdline_items(
         recipe, mode, bind, format_cpulist(expect),
         format_cpulist(isolated), args.cpus, args.loglevel)
-    append = (f"console={console},115200 rdinit=/init panic=-1 "
+    append = (f"console={console} rdinit=/init panic=-1 "
               f"loglevel={args.loglevel} " + " ".join(items))
     if args.append:
         append += " " + " ".join(args.append)
@@ -17925,7 +18798,8 @@ def main():
                     help="stream: distro stream (default, backports, ga, hwe; "
                          "repeatable)")
     pl.add_argument("--arch", action="append",
-                    help="architecture: amd64 or arm64 (repeatable)")
+                    help="architecture: amd64, arm64, riscv64, ppc64le, "
+                         "s390x, armhf, i386 and aliases (repeatable)")
     pl.add_argument("--flavor", action="append", metavar="FLAVOR",
                     help="kernel flavor filter (repeatable; default: all "
                          "published flavors; e.g. generic, rt, cloud, "
@@ -17945,7 +18819,8 @@ def main():
     pf.add_argument("--stream", action="append",
                     help="stream: distro stream (default, backports, ga, hwe)")
     pf.add_argument("--arch", action="append",
-                    help="architecture: amd64 or arm64 (default amd64)")
+                    help="architecture: amd64, arm64, riscv64, ppc64le, "
+                         "s390x, armhf, i386 and aliases (default amd64)")
     pf.add_argument("--flavor", metavar="FLAVOR",
                     help="kernel flavor (default: generic; e.g. rt, cloud, "
                          "debug, lowlatency, unsigned, 16k)")
@@ -17990,7 +18865,8 @@ def main():
     pp.add_argument("--stream", action="append",
                     help="limit prune to stream (repeatable)")
     pp.add_argument("--arch", action="append",
-                    help="limit prune to architecture (repeatable)")
+                    help="limit prune to architecture (canonical or alias, "
+                         "repeatable)")
     pp.add_argument("--flavor", action="append",
                     help="limit prune to kernel flavor (repeatable; missing "
                          "flavor metadata is treated as generic)")
@@ -18041,7 +18917,8 @@ def main():
                          "present (case-insensitive; missing flavor is "
                          "treated as generic; repeatable)")
     pc.add_argument("--arch", action="append",
-                    help="limit entries by architecture (repeatable)")
+                    help="limit entries by architecture (canonical or alias, "
+                         "repeatable)")
     pc.add_argument("--kernel", action="append", metavar="ID",
                     help="limit logs/builds/kernels/run to a canonical, "
                          "legacy or custom kernel ID (repeatable; aliases "
@@ -18098,8 +18975,8 @@ def main():
     pt.add_argument("--isolate", help="isolated CPU list (default 2..N-1)")
     pt.add_argument("--memory", type=int, default=1024)
     pt.add_argument("--timeout", type=int, default=None,
-                    help="QEMU timeout in seconds (default: 60 for amd64, "
-                         "300 for arm64 TCG)")
+                    help="QEMU timeout in seconds (default from the arch "
+                         "profile: 60 amd64, 180 i386, 300 other TCG)")
     pt.add_argument("--guest-module", action="append", default=[],
                     metavar="MODULE",
                     help="extra guest module to include with its closure "
@@ -18140,8 +19017,8 @@ def main():
     ps.add_argument("--cpus", type=int, default=4)
     ps.add_argument("--memory", type=int, default=1024)
     ps.add_argument("--timeout", type=int, default=None,
-                    help="guest readiness timeout in seconds (default: 60 "
-                         "for amd64, 300 for arm64 TCG)")
+                    help="guest readiness timeout in seconds (default "
+                         "from the arch profile: 60 amd64, 180 i386, 300 TCG)")
     ps.add_argument("--guest-module", action="append", default=[],
                     metavar="MODULE",
                     help="extra guest module to include with its closure "
@@ -18163,8 +19040,8 @@ def main():
     pr.add_argument("--cpus", type=int, default=4)
     pr.add_argument("--memory", type=int, default=1024)
     pr.add_argument("--timeout", type=int, default=None,
-                    help="QEMU timeout in seconds (default: 120 for amd64, "
-                         "480 for arm64 TCG)")
+                    help="QEMU timeout in seconds (default from the arch "
+                         "profile: 120 amd64, 300 i386, 480 other TCG)")
     pr.add_argument("--guest-module", action="append", default=[],
                     metavar="MODULE",
                     help="extra guest module to include with its closure "
