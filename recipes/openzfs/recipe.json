@@ -1,0 +1,246 @@
+{
+  "schema": 1,
+  "name": "openzfs",
+  "description": "OpenZFS kernel modules (spl, zfs), userland and affinity test",
+  "source": {
+    "kind": "git",
+    "required_paths": [
+      "configure.ac",
+      "module",
+      "lib"
+    ]
+  },
+  "legacy_build_path": true,
+  "legacy_userland_path": true,
+  "guest_dirs": [
+    "/etc/zfs",
+    "/var/run/zfs"
+  ],
+  "build": {
+    "kind": "commands",
+    "debug_args": [
+      "--enable-debug"
+    ],
+    "steps": [
+      {
+        "argv": [
+          "./autogen.sh"
+        ],
+        "stage": "configure"
+      },
+      {
+        "argv": [
+          "./configure",
+          "--with-config=kernel",
+          "--enable-linux-experimental",
+          "--with-linux={linux_src}",
+          "--with-linux-obj={linux_obj}",
+          "{debug_args}"
+        ],
+        "stage": "configure"
+      },
+      {
+        "argv": [
+          "make",
+          "-j{jobs}"
+        ],
+        "stage": "make"
+      }
+    ],
+    "env": {
+      "KERNEL_CC": "{kernel_cc}"
+    }
+  },
+  "modules": [
+    {
+      "name": "spl",
+      "path": "module/spl.ko",
+      "load": true,
+      "params": [
+        "spl_taskq_thread_bind=0"
+      ]
+    },
+    {
+      "name": "zfs",
+      "path": "module/zfs.ko",
+      "load": true
+    }
+  ],
+  "userland": {
+    "kind": "commands",
+    "debug_args": [
+      "--enable-debug"
+    ],
+    "steps": [
+      [
+        "./autogen.sh"
+      ],
+      [
+        "./configure",
+        "--with-config=user",
+        "{debug_args}"
+      ],
+      [
+        "make",
+        "-j{jobs}"
+      ],
+      [
+        "make",
+        "install",
+        "DESTDIR={destdir}"
+      ]
+    ],
+    "binaries": [
+      "zpool",
+      "zfs",
+      "zdb",
+      "zinject"
+    ],
+    "libraries": [
+      "libzfs.so*",
+      "libzpool.so*",
+      "libnvpair.so*",
+      "libzfs_core.so*"
+    ],
+    "requires": {
+      "commands": [
+        {
+          "name": "gcc",
+          "package": "gcc"
+        },
+        {
+          "name": "make",
+          "package": "make"
+        },
+        {
+          "name": "autoconf",
+          "package": "autoconf"
+        },
+        {
+          "name": "automake",
+          "package": "automake"
+        },
+        {
+          "name": "libtoolize",
+          "package": "libtool"
+        }
+      ],
+      "paths": [
+        {
+          "path": "/usr/include/uuid/uuid.h",
+          "package": "uuid-dev"
+        },
+        {
+          "path": "/usr/include/zlib.h",
+          "package": "zlib1g-dev"
+        },
+        {
+          "path": "/usr/include/blkid/blkid.h",
+          "package": "libblkid-dev"
+        },
+        {
+          "path": "/usr/include/libudev.h",
+          "package": "libudev-dev"
+        },
+        {
+          "path": "/usr/include/openssl/ssl.h",
+          "package": "libssl-dev"
+        },
+        {
+          "path": "/usr/include/tirpc/rpc/rpc.h",
+          "package": "libtirpc-dev"
+        },
+        {
+          "path": "/usr/include/libaio.h",
+          "package": "libaio-dev"
+        },
+        {
+          "path": "/usr/include/libelf.h",
+          "package": "libelf-dev"
+        }
+      ],
+      "libs": [
+        {
+          "name": "libuuid.so",
+          "package": "uuid-dev"
+        },
+        {
+          "name": "libz.so",
+          "package": "zlib1g-dev"
+        },
+        {
+          "name": "libblkid.so",
+          "package": "libblkid-dev"
+        },
+        {
+          "name": "libudev.so",
+          "package": "libudev-dev"
+        },
+        {
+          "name": "libssl.so",
+          "package": "libssl-dev"
+        },
+        {
+          "name": "libtirpc.so",
+          "package": "libtirpc-dev"
+        },
+        {
+          "name": "libaio.so",
+          "package": "libaio-dev"
+        },
+        {
+          "name": "libelf.so",
+          "package": "libelf-dev"
+        }
+      ]
+    }
+  },
+  "test": {
+    "kind": "payload",
+    "default_mode": "isolcpus",
+    "modes": {
+      "isolcpus": {
+        "arg": "isolcpus={isolated}",
+        "isolate": true,
+        "config": [
+          "CONFIG_CPU_ISOLATION"
+        ]
+      },
+      "nohz_full": {
+        "arg": "nohz_full={isolated}",
+        "isolate": true,
+        "config": [
+          "CONFIG_CPU_ISOLATION",
+          "CONFIG_NO_HZ_FULL"
+        ]
+      },
+      "none": {
+        "arg": null,
+        "isolate": false
+      }
+    },
+    "cmdline": [
+      "hb_mode=test",
+      "hb_bind={bind}",
+      "hb_expect={expect}",
+      "hb_check={check}"
+    ],
+    "check_by_bind": {
+      "0": "exact"
+    },
+    "default_check": "subset",
+    "bind_choices": [
+      0,
+      1
+    ],
+    "default_bind": 0,
+    "parse": {
+      "kernel_prefix": "HB_KERNEL ",
+      "result_prefix": "HB_RESULT ",
+      "thread_prefix": "HB_THREAD ",
+      "mask_regex": "\\bmask=(\\S+)",
+      "pass_prefix": "HB_RESULT PASS",
+      "result_missing": "HB_RESULT missing"
+    }
+  }
+}

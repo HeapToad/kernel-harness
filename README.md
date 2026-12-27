@@ -4,12 +4,15 @@ Reusable, low-cost way to test kernel-module changes across many kernels and
 distributions without downloading or installing full cloud images / VMs.
 
 The harness fetches individual kernel/header packages from supported upstream
-repositories (not full images), builds OpenZFS modules against those headers on
-the host, and boots the kernel with a tiny generated initramfs in QEMU. It
-supports **amd64** and **arm64** as first-class canonical architectures for
-kernel acquisition, module builds and guest boot tests. Debian behavior,
-cached kernels, build labels and custom kernels from earlier versions remain
-usable through legacy aliases.
+repositories (not full images), builds recipe-declared kernel modules against
+those headers on the host, and boots the kernel with a tiny generated initramfs
+in QEMU. Recipes are drop-in JSON manifests under `recipes/<name>/`; this
+repository ships an OpenZFS recipe (`recipes/openzfs/recipe.json`) and a
+minimal generic `kbuild` example (`recipes/example-kbuild/`). It supports
+**amd64** and **arm64** as first-class canonical architectures for kernel
+acquisition, module builds and guest boot tests. Debian behavior, cached
+kernels, build labels and custom kernels from earlier versions remain usable
+through legacy aliases.
 
 Supported sources: Debian, Ubuntu, Fedora, AlmaLinux, RockyLinux, and optional
 RHEL proper through an explicitly configured repository. See
@@ -19,7 +22,8 @@ One run needs only:
 
 - the kernel's `vmlinuz` (from the distro kernel image package),
 - extracted headers/kernel-devel for compiling the modules on the host,
-- a tiny generated initramfs (PID 1 test binary + the two `.ko` files).
+- a tiny generated initramfs (PID 1 test binary + recipe-declared `.ko`
+  files).
 
 There is no cloud-init, no apt in a guest, and no persistent disk. An optional
 kernel-independent base rootfs adds busybox `init`, static dropbear SSH, a 9p
@@ -38,21 +42,29 @@ The harness source and documentation are licensed GPL-2.0-or-later; see
 
 | Path | Purpose |
 |---|---|
-| `<repo>/kernel-harness.py` | Fetch/list/pin/unpin/prune/clean/build/test/shell/run/userland/qga/stop CLI |
-| `<repo>/tests/` | Stdlib-only fixture tests for clean, pinning and prune (temp data dirs; no real data changes) |
+| `<repo>/kernel-harness.py` | Fetch/list/pin/unpin/prune/clean/recipe/build/test/shell/run/userland/qga/stop CLI |
+| `<repo>/recipes/` | Drop-in recipe directories (`recipes/openzfs/`, generic `recipes/example-kbuild/`); all project-specific build/module/test/userland glue lives here |
+| `<repo>/tests/` | Stdlib-only fixture tests for clean, pinning, prune and recipes (temp data dirs; no real data changes) |
 | `<repo>/data/` | Default data directory (override with `--data-dir` or `KERNEL_HARNESS_DIR`) |
-| `<repo>/harness.local.json` | Optional ignored local config, e.g. `{"test_payload": "/abs/path/init.c", "source_repo": "/path/to/zfs"}` |
-| external test payload (`init.c`) | OpenZFS-specific affinity payload kept outside the repo (in the OpenZFS tree at `.meta/workflow/kernel-harness/init.c`); compiled as `/test/hb-affinity` |
+| `<repo>/harness.local.json` | Optional ignored local config, e.g. `{"test_payload": "/abs/path/init.c", "source_repo": "/path/to/zfs", "default_recipe": "openzfs"}` |
+| external test payload | Optional C source kept outside the repo (for OpenZFS: `.meta/workflow/kernel-harness/init.c`); compiled as `/test/payload` |
 
-The test payload is resolved in this priority order: `--test-payload PATH`
-(`test`, `run`, `shell`), `KERNEL_HARNESS_TEST_PAYLOAD`, the `test_payload` key
-in `<repo>/harness.local.json`, otherwise a clear error explains how to provide
-it. The compiled helper is cached per arch under `cache/` (amd64) or
-`cache/arm64/` together with an `init.stamp` recording the payload path/content
-digest; changing either recompiles the helper. Keeping OpenZFS-specific test
-code external lets the harness core remain generic. The optional `source_repo`
-local-config key selects the OpenZFS tree when the current directory is not an
-OpenZFS checkout (for example, when running from the harness repository root).
+The optional external test payload is resolved in this priority order:
+`--test-payload PATH` (`test`, `run`, `shell`), `KERNEL_HARNESS_TEST_PAYLOAD`,
+the `test_payload` key in `<repo>/harness.local.json`. Recipes with a payload
+test section require a payload (`test` fails clearly if none is configured);
+`run`/`shell` compile and include it only when configured. The compiled helper
+is cached per arch under `cache/` (amd64) or `cache/arm64/` together with an
+`init.stamp` recording the payload path/content digest; changing either
+recompiles the helper. Keeping OpenZFS-specific test code external and
+described by `recipes/openzfs/recipe.json` lets the harness core remain generic.
+
+Recipe selection priority is `--recipe NAME`, `KERNEL_HARNESS_RECIPE`, then
+`default_recipe` in `harness.local.json`; with none selected, commands that use
+recipes fail with the available recipe list. The optional `source_repo`
+local-config key supplies a default git source tree for the OpenZFS recipe when
+the current directory is not an OpenZFS checkout (for example, when running
+from the harness repository root).
 
 The data directory contains:
 
@@ -78,11 +90,13 @@ kernels/<id>/
   manifest.json                                   normalized manifest (schema 2; legacy schemas readable)
   .pinned                                         optional pin sidecar JSON (manifest is never rewritten)
   boot-modules/                                   guest module closure + modules.dep + manifest.json
-build/<id>/<label>/
-  modules/{spl.ko,zfs.ko}                         built modules
-  manifest.json, build.log                        build record and log
-  initramfs*.cpio.gz, initramfs*.stamp            cached test/cmd initramfs
-userland/<label>/{root/,manifest.json,build.log}  exported OpenZFS userland tree (amd64 hosts)
+build/<id>/<label>/                               legacy-compatible recipes (OpenZFS)
+build/<id>/<recipe>/<label>/                      other recipes (avoids label collisions)
+  modules/<recipe module basenames>               built modules (e.g. spl.ko, zfs.ko)
+  manifest.json, build.log                        build recipe metadata + record/log
+  initramfs*.cpio.gz, initramfs*.stamp            cached test/cmd/shell initramfs
+userland/<label>/{root/,manifest.json,build.log}  legacy-compatible userland export
+userland/<recipe>/<label>/...                     other recipe userland exports
 run/                                              detached-guest state JSON and qga/qmp sockets
 share/                                            fallback 9p host share when no userland export exists
 logs/                                             serial/qemu logs from boots
@@ -120,7 +134,7 @@ authentication disabled (guest root login is key-only).
 | Module builds (arm64) | `aarch64-linux-gnu-gcc`, `aarch64-linux-gnu-as`, `-ld`, `-ar`, `-objcopy`, `-objdump`, `-nm`, `-strip`, `-readelf` | Installed on the verification host: `gcc-aarch64-linux-gnu` 4:12.2.0-3, `gcc-12-aarch64-linux-gnu` 12.2.0-14cross1, `binutils-aarch64-linux-gnu` 2.40-2, `libc6-dev-arm64-cross` 2.36-8cross1, `libgcc-12-dev-arm64-cross` 12.2.0-14cross1, `linux-libc-dev-arm64-cross` 6.1.4-1cross1. The cross sysroot lacks `libcrypt`; static guest dropbear is then built key-only (see rootfs notes) |
 | Guest boot (amd64) | `qemu-system-x86_64` | `-accel kvm -cpu host`, `ttyS0` |
 | Guest boot (arm64) | `qemu-system-aarch64` | Installed on the verification host via Debian 12 `qemu-system-arm` 1:7.2+dfsg-7+deb12u18+b3 (`qemu-system-aarch64` QEMU 7.2.22), plus `qemu-efi-aarch64` 2022.11-6+deb12u2 / `qemu-efi-arm`; `-machine virt`, `-cpu max`, TCG on x86_64 hosts, `ttyAMA0` |
-| Optional userland export (amd64 only) | `gcc`, `make`, `autoconf`, `automake`, `libtool` (`libtoolize`), `uuid-dev`, `zlib1g-dev`, `libblkid-dev`, `libudev-dev`, `libssl-dev`, `libtirpc-dev`, `libaio-dev`, `libelf-dev`, `ssh-keygen` | The harness checks these and reports exact missing package names; it does not substitute distro `zfsutils-linux` binaries |
+| Optional userland export (amd64 only) | Example (OpenZFS recipe): `gcc`, `make`, `autoconf`, `automake`, `libtool` (`libtoolize`), `uuid-dev`, `zlib1g-dev`, `libblkid-dev`, `libudev-dev`, `libssl-dev`, `libtirpc-dev`, `libaio-dev`, `libelf-dev`, `ssh-keygen` | Recipe-declared `requires` entries are checked preflight and report exact missing package names; the harness never installs packages and does not substitute distro-provided userland binaries |
 | GPG verification (best effort) | `gpg`, `gpgv`, distro keyring/key | Checksums are mandatory; GPG is recorded truthfully as verified/unverified/unavailable and never blocks default fetch |
 
 Environment variables:
@@ -128,6 +142,7 @@ Environment variables:
 | Variable | Meaning |
 |---|---|
 | `KERNEL_HARNESS_DIR` | Default data directory (same as `--data-dir`; default `<repo>/data`) |
+| `KERNEL_HARNESS_RECIPE` | Default recipe name (overridden by `--recipe`; then `default_recipe` in `harness.local.json`) |
 | `KERNEL_HARNESS_TEST_PAYLOAD` | External test payload source path (overridden by `--test-payload`) |
 | `KERNEL_HARNESS_LOCK_TIMEOUT` | Lock wait timeout in seconds (default `600`) |
 | `KERNEL_CC`, `KERNEL_LD` | Override host compiler/linker for native amd64 builds |
@@ -263,6 +278,267 @@ Legacy compatibility:
   after success; its `build/`, `logs/`, `userland/` and custom kernels are
   preserved.
 
+## Recipes
+
+Recipe support keeps `kernel-harness.py` project-agnostic. The core owns
+distro/index discovery, download/verification, kernel extraction/normalization,
+caching/TTL/refresh/prune/locks, compiler/toolchain/kbuild normalization,
+module artifact validation, QEMU boot, rootfs/initramfs, boot-module closure,
+data layout, cleanup and recipe loading/validation. A recipe carries only
+project-specific glue:
+
+- how to obtain/validate source (optional; generic git/local export is in core);
+- how to build modules against the selected kernel headers/kbuild;
+- which module outputs exist and how to load them (order/parameters);
+- optional `userland` build/export details and host prerequisite checks;
+- optional `test` payload protocol (kernel cmdline/parse configuration).
+
+Recipes never acquire kernels, manage QEMU/rootfs, load host modules, require
+sudo, install packages or create host pools. Adding a module or project must
+not require editing `kernel-harness.py`. The repository ships:
+
+- `recipes/openzfs/recipe.json` — OpenZFS `spl`/`zfs` module build, userland
+  export, external payload test protocol and host prerequisite declarations.
+- `recipes/example-kbuild/` — minimal generic out-of-tree `kbuild` example and
+  template (`recipe.json` + `src/example_kbuild.c`/`Makefile`).
+
+The core contains no OpenZFS identifiers or OpenZFS test code; project-specific
+names such as `spl.ko`, `zfs.ko`, `spl_taskq_thread_bind`, `zpool`/`zfs`/`zdb`/
+`zinject`, `--enable-debug`, `/etc/zfs`, and the external payload's `hb_*`
+protocol live in `recipes/openzfs/recipe.json`.
+
+### Recipe selection and CLI
+
+`--recipe NAME` is accepted by `build`, `userland`, `test`, `run` and `shell`.
+Selection precedence is:
+
+1. `--recipe NAME`
+2. `KERNEL_HARNESS_RECIPE` environment variable
+3. `default_recipe` in `harness.local.json`
+4. otherwise a clear error listing available recipes
+
+The ignored local config on the development host sets
+`"default_recipe": "openzfs"` so pre-recipe OpenZFS commands keep working.
+Users of the generic example pass `--recipe example-kbuild` (or set
+`KERNEL_HARNESS_RECIPE`/`default_recipe`).
+
+```sh
+$K recipe list                 # name, build kind, module count, description
+$K recipe validate [NAME]      # static validation (all recipes when NAME omitted)
+$K build <kernel> --recipe openzfs --label patched
+$K build <kernel> --recipe example-kbuild --label example
+$K test <kernel> --recipe openzfs --label patched --mode isolcpus --bind 0
+```
+
+`recipe validate` reports every structural error with a nonzero exit status. It
+does not require host build tools/packages; host/prerequisite checks run at
+command preflight (after cache hits where applicable).
+
+### Drop-in directory and manifest schema 1
+
+A recipe is `recipes/<name>/recipe.json` plus optional executable hook scripts
+and optional local source files. `schema` must be `1`; `name` must match the
+directory name; `description` is required. Unknown fields are rejected to catch
+typos. All file paths inside a recipe are relative to the recipe/source/build
+directory, must not contain `..`/`.` components or absolute paths, and must not
+escape those roots.
+
+```json
+{
+  "schema": 1,
+  "name": "example-kbuild",
+  "description": "Example out-of-tree kernel module (kbuild template)",
+  "source": {"kind": "local", "dir": "src"},
+  "build": {"kind": "kbuild", "make_args": ["V=0"]},
+  "modules": [
+    {"name": "example_kbuild", "path": "example_kbuild.ko",
+     "load": true, "params": ["greeting=hello_harness"]}
+  ]
+}
+```
+
+Manifest fields:
+
+- **`source`** (optional; default `{"kind": "git"}`):
+  - `kind: "git"`: core selects `--src`, then the cwd git top-level/cwd, then
+    `source_repo` in `harness.local.json`, choosing the first candidate that
+    contains all `required_paths`; `validate_source_tree()` gives a clear error
+    when an explicit path lacks required entries. `--ref` selects the commit
+    (default `HEAD`) and `--worktree-diff` applies tracked changes before
+    build. Required paths are recipe-declared (OpenZFS: `configure.ac`,
+    `module`, `lib`); core has no hardcoded project markers.
+  - `kind: "local"`: `dir` (relative to the recipe directory) is copied into the
+    build/export source directory itself. `--src`/`--worktree-diff` are rejected
+    for local-source recipes. This is intended for self-contained generic
+    examples/templates.
+  - `required_paths` is also validated for local source trees.
+- **`legacy_build_path` / `legacy_userland_path`** (bool, optional): when true,
+  builds use the historical `build/<kernel>/<label>/` and userland exports use
+  `userland/<label>/` paths and may reuse legacy manifests without recipe
+  metadata. The migrated OpenZFS recipe sets both to `true`; all other recipes
+  use `build/<kernel>/<recipe>/<label>/` and `userland/<recipe>/<label>/` to
+  avoid label collisions. Alias resolution for recipes is recipe-aware;
+  non-legacy recipes never pick up a colliding legacy path.
+- **`guest_dirs`** (list of normalized absolute paths, optional): directories
+  created in the guest initramfs root before boot (OpenZFS declares
+  `/etc/zfs` and `/var/run/zfs`). Core rootfs code no longer hardcodes them.
+- **`requires`** and **`userland.requires`** (optional objects): host `commands`
+  (`{"name": "...", "package": "..."}` or a string), `paths`
+  (`{"path": "/abs/path", "package": "..."}`) and `libs`
+  (`{"name": "libfoo.so", "package": "..."}`). Top-level `requires` is checked
+  for `build` and `userland`; `userland.requires` is checked for `userland`.
+  Missing entries fail before costly work with:
+  `missing host prerequisites for recipe '<name>': <packages> (install manually;
+  the harness does not run package managers)`. `package` is an operator hint;
+  the harness never installs packages.
+- **`build`** (required): `kind` is one of `commands`, `kbuild`, `hook`.
+  - `commands`: `steps` is a non-empty list; each step is an argv array or an
+    object `{"argv": [...], "stage": "configure"|"make", "env": {...}, "cwd":
+    "relative/dir"}` (`stage` defaults to `make`, `cwd` defaults to the exported
+    source root and must stay inside it). `env` (build-level) and per-step `env`
+    merge over the stage environment. `stage: "configure"` uses the
+    configure-stage toolchain environment (no `CC`/`LD`/... overrides for cross
+    builds); `stage: "make"` uses the full make-stage environment (`CC`, `LD`,
+    `AS`, `AR`, `CROSS_COMPILE`, `ARCH`, host tool variables). This preserves
+    the existing configure-vs-make toolchain distinction. `debug_args` is a
+    recipe-declared argv list (OpenZFS declares `--enable-debug`); core never
+    hardcodes it.
+  - `kbuild`: core runs `make -C {linux_obj} M={src}[/src_subdir] [make_args...]
+    modules` with the normalized make-stage kbuild environment plus recipe
+    `env`; supports `src_subdir`, `make_args` (placeholders allowed) and
+    module output globs. `steps` is not allowed. Ideal for out-of-tree drivers.
+  - `hook`: exactly one of `script` or `hook` naming an executable path inside
+    the recipe directory (validated statically for existence/executable bit;
+    never run as root). The hook runs with cwd = exported source root; stdout/
+    stderr are logged to `build.log`. Stable hook environment ABI:
+    `KERNEL_HARNESS_RECIPE_NAME`, `KERNEL_HARNESS_RECIPE_DIR`,
+    `KERNEL_HARNESS_RECIPE_HASH`, `KERNEL_HARNESS_HOOK=build`,
+    `KERNEL_HARNESS_BUILD_DIR`, `KERNEL_HARNESS_SRC`,
+    `KERNEL_HARNESS_LINUX_SRC`, `KERNEL_HARNESS_LINUX_OBJ`,
+    `KERNEL_HARNESS_KERNEL_CC`, `KERNEL_HARNESS_KERNEL_LD`,
+    `KERNEL_HARNESS_ARCH`, `KERNEL_HARNESS_KERNEL_RELEASE`,
+    `KERNEL_HARNESS_JOBS`, `KERNEL_HARNESS_DEBUG` (`1`/`0`),
+    `KERNEL_HARNESS_LOG`, plus the toolchain environment and recipe `env`.
+  - Placeholders (validated before use; unknown `{name}` is an error):
+    `{linux_src}`, `{linux_obj}`, `{src}` (exported source root), `{build_dir}`
+    (label directory), `{jobs}`, `{arch}` (canonical kernel arch), `{cross_compile}`
+    (empty or cross prefix), `{kernel_cc}`, `{kernel_ld}`, `{kernel_release}`,
+    `{debug_args}`. A standalone `"{debug_args}"` argv element expands to the
+    recipe `debug_args` list when debug is enabled and to nothing with
+    `--no-debug`; inside environment values it expands space-separated.
+- **`modules`** (required, non-empty, ordered): each entry is
+  `{"name": "spl", "path": "module/spl.ko", "load": true, "params": [...]}` or
+  uses `"paths": ["glob/*.ko", ...]` instead of `path` (exactly one of `path`/
+  `paths`). Patterns are relative to the exported source tree first, then the
+  build label directory, and may be globs. Names must be unique; fixed output
+  basenames must be unique. After the build, core resolves all outputs, errors
+  on missing/duplicate outputs, checks ELF architecture against the kernel arch,
+  and checks the module's `.modinfo` `vermagic` kernel release against the
+  kernel release when it can be derived from the extraction/manifest (clear
+  error on mismatch; skipped when a minimal/module fixture carries no vermagic).
+  Modules are copied atomically into `modules/` preserving basenames (so
+  external payloads keep finding `/test/spl.ko`, `/test/zfs.ko`); a failed
+  build preserves the previous `modules/` directory and manifest. The build
+  manifest records each module's `name`, `sha256`, `size`, `load` and `params`.
+- **`userland`** (optional): `kind` is `commands` or `hook`; `steps` use the
+  same argv/object format as `commands` builds (without `stage`); `env`,
+  `debug_args`, and hook `script`/`hook` work as above. Userland placeholders:
+  `{src}`, `{build_dir}`, `{jobs}`, `{destdir}` (exported root), `{arch}`
+  (host arch), `{kernel_cc}` (env `KERNEL_CC` or `gcc`), `{debug_args}`. Hook
+  mode sets the same `KERNEL_HARNESS_*` variables plus
+  `KERNEL_HARNESS_DESTDIR` and `KERNEL_HARNESS_HOOK=userland`. Required outputs
+  are declared by `binaries` (list of names searched recursively for ELF files,
+  or relative output globs; duplicate names error) and `libraries` (basename
+  globs; every glob must match at least one exported file). Core captures the
+  `ldd` closure, bundled loader/libs, `bin/*` wrappers and `env.sh`, and records
+  `binaries`, `library_dirs`, `host_libs` and recipe metadata in the manifest.
+  `userland` remains **amd64-host-only**; another host fails with an explicit
+  deferral error.
+- **`test`** (optional): `kind` must be `"payload"`. `modes` maps mode names to
+  `{"arg": "isolcpus={isolated}"|null, "isolate": true|false, "config":
+  ["CONFIG_*", ...]}`; `default_mode` names one. `cmdline` is a list of strings
+  with placeholders `{bind}`, `{expect}`, `{check}`, `{isolated}`, `{mode}`,
+  `{cpus}`, `{loglevel}`; `{check}` is derived from `check_by_bind` (bind value
+  mapping) falling back to `default_check`. `bind_choices`/`default_bind`
+  define accepted `--bind` values. `parse` defines `kernel_prefix`,
+  `result_prefix`, `thread_prefix`, `pass_prefix`, `mask_regex` (must contain a
+  capturing group for the mask value) and optional `result_missing` text.
+  `test` preflights required kernel `config` symbols from the mode, verifies
+  the recipe's built modules exist, compiles the external payload, builds an
+  initramfs with the payload at `/test/payload` and generic `/test/run.sh`,
+  builds the kernel cmdline from the recipe template, runs QEMU, parses the
+  serial output with the recipe parse config, prints a human summary
+  (`kernel: ...`, `mode: ...`, `threads: ...`, result line, expectation, log)
+  and exits 0 only when the expectation matches.
+  Recipes without a `test` section fail clearly before QEMU with guidance to
+  use `run --cmd` or add a `test` section. A payload test recipe requires an
+  external payload configured via `--test-payload`/`KERNEL_HARNESS_TEST_PAYLOAD`/
+  `test_payload`; `run`/`shell` compile and include the payload only when one
+  is configured (the payload is optional there).
+
+### Validation errors
+
+Static validation (`load_recipe`, `recipe validate`) runs before costly work
+and reports combined errors for: missing/invalid JSON; wrong schema; name not
+matching the directory; missing/unknown fields; invalid description; unknown
+build/userland/test kind; empty/invalid steps; invalid stage; hook missing,
+non-executable, both `script`/`hook`, or escaping the recipe directory; unknown
+placeholders; unsafe/absolute/`..` paths; invalid globs; duplicate module names
+or fixed basenames; invalid `modules`/`params`/`binaries`/`libraries` types;
+invalid `guest_dirs`; unsupported test spec, missing mode/config/parse fields,
+invalid regex/capturing group, missing default check; invalid `requires` fields;
+non-boolean legacy flags. Runtime checks report missing build outputs, ELF arch
+mismatches, vermagic release mismatches, duplicate output basenames, missing
+userland binaries/libraries, missing host prerequisites, missing built modules
+on `test`/`run`/`shell`, and source trees that do not match `required_paths`.
+
+### Recipe hash, cache keys and legacy compatibility
+
+Each recipe has a deterministic manifest hash: SHA-256 over canonical JSON
+(sorted keys, compact separators) plus SHA-256 digests of every referenced hook
+script (`build.script`/`hook`, `userland.script`/`hook`) keyed by relative path.
+The build and userland manifests record:
+
+```json
+"recipe": {"name": "openzfs", "hash": "<sha256>", "kind": "commands", "schema": 1}
+```
+
+Cache hits require the label directory's manifest and module/export outputs to
+be complete and, when recipe metadata is present, the recipe name and hash to
+match. Legacy manifests without `recipe` fields remain valid only for
+`legacy_build_path`/`legacy_userland_path` recipes (the migrated OpenZFS recipe)
+so existing cached labels keep working. `--force` always rebuilds. Build
+manifests also record source kind/ref/diff, debug flag, kernel identity/arch,
+kernel release, toolchain/compiler/binutils, toolchain/kbuild env,
+sanitized config, tool runtime, host tools, BTF/objtool, build inputs, artifact
+hashes and timestamps; module entries now carry recipe metadata (`name`, `load`,
+`params`, `sha256`, `size`). Existing legacy build labels and
+`userland/patched` remain usable through the OpenZFS recipe's legacy flags and
+kernel aliases; `clean builds`/`clean userland` understand both legacy and
+nested recipe-qualified directories.
+
+### Recipe authoring checklist (acceptance criteria)
+
+1. Add only `recipes/<name>/recipe.json` (+ optional executable hook/local
+   source); do not edit `kernel-harness.py`.
+2. Declare `schema`, matching `name`, description, source contract (if
+   project-specific markers are needed), and `build.kind`.
+3. Declare ordered `modules` with output paths/globs, `load` and `params`; keep
+   output basenames stable for external payloads/scripts.
+4. Declare `debug_args` if the build has a debug switch (`--no-debug` must work
+   without core changes).
+5. Add optional `userland` (`binaries`, `libraries`, `requires`) only when the
+   project needs a host-side userland export.
+6. Add optional `test` only for a payload protocol; otherwise users run
+   `run --cmd`/shell scripts.
+7. Use `guest_dirs` for project-specific guest paths rather than adding paths
+   to core rootfs code.
+8. Ensure `recipe validate` succeeds, placeholders/paths/hooks are safe, no
+   kernel acquisition/QEMU/host module load/root/package install logic is in the
+   recipe, and outputs validate by ELF arch/vermagic.
+9. Add fixture tests and docs for new behavior; run the full unittest suite.
+   The shipped `example-kbuild` recipe is the minimal template.
+
 ## CLI
 
 Set `K=~/workspace/vm/kernel-harness/kernel-harness.py` in the examples.
@@ -331,11 +607,28 @@ headers/kbuild/devel, and small base/meta packages are downloaded for a fetch
 Size examples observed: Debian trixie amd64 119 MiB; Ubuntu GA amd64 31 MiB;
 Fedora 44 amd64 81 MiB; AlmaLinux 9 amd64 38 MiB; RockyLinux 9 amd64 38 MiB.
 
-### Build modules for a kernel
+### Build recipe modules for a kernel
 
-The harness exports the requested git revision, optionally applies the tracked
-working-tree diff, runs `autogen.sh`, `configure --with-config=kernel
---enable-linux-experimental`, and `make`, then keeps only `spl.ko` and `zfs.ko`.
+`build` resolves the selected recipe and executes its declared build kind.
+The OpenZFS recipe (`commands`) exports the requested git revision, optionally
+applies the tracked working-tree diff, runs `autogen.sh`, `configure
+--with-config=kernel --enable-linux-experimental --with-linux=... --with-linux-obj=...
+[--enable-debug]`, and `make`, then validates/stages `module/spl.ko` and
+`module/zfs.ko` declared by the recipe. The generic `kbuild` example builds
+`example_kbuild.ko` directly against the extracted headers; a `hook` build runs
+one executable recipe script.
+
+```sh
+# Generic out-of-tree kbuild example (recipe-local source, no OpenZFS)
+$K build bookworm-6.1.0-50 --recipe example-kbuild --label example
+$K run bookworm-6.1.0-50 --recipe example-kbuild --label example \
+  --cmd 'cat /tmp/modules.load.log; grep "^example_kbuild " /proc/modules'
+
+# OpenZFS (--recipe openzfs, KERNEL_HARNESS_RECIPE=openzfs, or default_recipe)
+$K build bookworm-6.1.0-50 --recipe openzfs --label patched --worktree-diff
+```
+
+The examples below omit `--recipe` when the local default is OpenZFS.
 
 ```sh
 # Patched working tree (tracked changes only)
@@ -355,24 +648,39 @@ $K build custom-7.4-rc6-rcu --label patched
 
 Build behavior and options:
 
-- Run from an OpenZFS checkout, pass `--src /path/to/zfs`, or set
-  `"source_repo"` in `harness.local.json` (used when the current directory is
-  not an OpenZFS tree, e.g. from the harness repo root); `--ref` selects the
-  commit (default `HEAD`); `--worktree-diff` applies tracked `git diff` on top.
+- Source selection follows the recipe's `source` contract: for `kind: "git"`
+  core uses `--src`, else the cwd git tree/cwd, else `source_repo` in
+  `harness.local.json` when the candidate satisfies recipe-declared
+  `required_paths` (OpenZFS requires `configure.ac`, `module`, `lib`); `--ref`
+  selects the commit (default `HEAD`); `--worktree-diff` applies tracked
+  `git diff` on top. Recipes with `kind: "local"` copy their recipe-local
+  source directory and reject `--src`/`--worktree-diff`.
 - Labels are free-form (`base`, `patched`, `rev2`, ...). Builds are cached; a
-  matching existing build prints `cached build: .../modules`. Use `--force` to
-  rebuild after changing source/ref.
-- `--no-debug` omits `--enable-debug`; default matches acceptance testing
-  (debug). `--jobs N` controls make parallelism. `--keep-build` keeps the
+  matching existing build prints `cached build: .../modules`. Legacy-compatible
+  recipes (OpenZFS) use `build/<id>/<label>/`, other recipes use
+  `build/<id>/<recipe>/<label>/`; kernel aliases are resolved for both. Cache
+  validity checks complete module outputs and recipe name/hash when recorded
+  (legacy OpenZFS manifests without recipe fields remain reusable). Use
+  `--force` to rebuild after changing source/ref.
+- `--no-debug` omits the recipe-declared debug arguments (`debug_args`; OpenZFS
+  declares `--enable-debug`); default matches acceptance testing (debug).
+  `--jobs N` controls make parallelism (and `{jobs}`). `--keep-build` keeps the
   temporary source tree.
+- Build kinds are `commands` (ordered argv steps with placeholders and
+  configure/make env stages), `kbuild` (generic external module `make -C
+  {linux_obj} M=... modules`), and `hook` (one executable recipe script with
+  the documented `KERNEL_HARNESS_*` ABI); see [Recipes](#recipes).
 - Builds consume manifest paths (`vmlinuz`, `linux_src`, `linux_obj`, config,
   `Module.symvers`, etc.) rather than Debian-specific layout. It copies or
   decompresses `.config` into `linux_obj/.config` when needed, copies generated
   kbuild files/symvers when needed, decompresses `symvers.xz/.gz/.zst`,
   repairs `build`/`source` module links, and reports missing/incomplete inputs.
-- Built `spl.ko`/`zfs.ko` ELF architecture is checked against the kernel arch;
-  modules are staged and installed atomically so a failed rebuild preserves the
-  previous `modules/` and manifest.
+- Recipe-declared module outputs (for example `module/spl.ko` and
+  `module/zfs.ko`) are resolved (paths/globs relative to source/build),
+  checked for missing/duplicate outputs, ELF architecture against the kernel
+  arch, and `.modinfo` `vermagic` kernel release when derivable; modules are
+  staged and installed atomically so a failed rebuild preserves the previous
+  `modules/` and manifest.
 - Arm64 builds require the `aarch64-linux-gnu-*` cross toolchain (exact missing
   list and Debian/Ubuntu package names are reported before touching the kernel).
   Cross builds use `ARCH=arm64`, `CROSS_COMPILE=aarch64-linux-gnu-`; target-arch
@@ -390,8 +698,9 @@ Build behavior and options:
   reject module load with an ftrace patching BUG.
 - `KERNEL_CC`/`KERNEL_LD` override the native compiler/linker; `KBUILD_BUILD_*`
   defaults are deterministic and can be overridden from the environment.
-- `build/<id>/<label>/manifest.json` records kernel identity/arch, ref/repo,
-  debug flag, toolchain/compiler/binutils, `toolchain_env`, `kbuild_env`,
+- `build/.../manifest.json` records `recipe` (name/hash/kind/schema), kernel
+  identity/arch, source kind/ref/repo, debug flag, `modules` (name/load/params/
+  sha256/size), toolchain/compiler/binutils, `toolchain_env`, `kbuild_env`,
   `sanitized_config`, `tool_runtime`, `host_tools`, `btf`, `objtool`,
   `build_inputs`, artifact hashes and timestamps.
 
@@ -506,34 +815,50 @@ $K qga ubuntu-24.04-ga-amd64-6.8.0-163-generic get /tmp/remote.txt ./fetched.txt
 $K stop ubuntu-24.04-ga-amd64-6.8.0-163-generic
 ```
 
-Shared `test`/`run`/`shell` options: `--label`, `--cpus` (default 4), `--memory`
-(default 1024 MB), `--timeout`, `--guest-module` (repeatable), `--loglevel`
-(default 3), `--append` (repeatable), `--numa N`. `test` adds `--bind 0|1`,
-`--mode isolcpus|nohz_full|none`, `--isolate`, `--expect pass|fail`. `run`/`shell`
-add `--userland`/`--share`; `run` requires `--cmd`; `shell` adds `--detach` and
-`--ssh-port`. Per-arch timeout defaults: amd64 test/run/shell 60/120/60 s; arm64
-TCG 300/480/300 s.
+Shared `test`/`run`/`shell` options: `--recipe`, `--label`, `--cpus` (default
+4), `--memory` (default 1024 MB), `--timeout`, `--guest-module` (repeatable),
+`--loglevel` (default 3), `--append` (repeatable), `--numa N`. `test` adds
+`--bind VALUE`, `--mode MODE`, `--isolate`, `--expect pass|fail`, where modes,
+bind choices, defaults and kernel-config requirements are declared by the
+recipe's `test` section (OpenZFS declares `--mode isolcpus|nohz_full|none` and
+`--bind 0|1`). `run`/`shell` add `--userland`/`--share`; `run` requires `--cmd`;
+`shell` adds `--detach` and `--ssh-port`. Per-arch timeout defaults: amd64
+test/run/shell 60/120/60 s; arm64 TCG 300/480/300 s.
 
-`test` builds a gzipped newc initramfs containing the base rootfs, the static
-`/test/hb-affinity` compiled from the external test payload, and the two
-modules, boots the kernel directly with QEMU and checks every new ZFS/SPL
-kthread's `Cpus_allowed_list` from `/proc/<pid>/status`. It prints the kernel
-release, per-mask thread counts, `HB_RESULT PASS|FAIL`, and the log path in
-`logs/`. A test run reuses existing build caches and boot-module caches where
-applicable.
+`test` requires a recipe with a `test` section (currently `kind: "payload"`). It
+builds a gzipped newc initramfs containing the base rootfs, the static
+`/test/payload` compiled from the external payload source, generic
+`/test/run.sh` (execs `/test/payload`), recipe modules at `/test/<basename>`,
+`/test/modules.conf`, recipe `guest_dirs`, and boots the kernel with a cmdline
+built from the recipe's `test.cmdline`/mode templates. Serial output is parsed
+using the recipe's prefixes/regex; the harness prints the kernel release,
+per-mask thread counts, the result line, the expectation and the log path, and
+exits 0 only when the expectation matches. For the OpenZFS recipe the external
+payload loads `spl.ko` with the `hb_bind`-selected `spl_taskq_thread_bind`
+parameter and `zfs.ko`, then checks new `PPid == 2` threads against the expected
+mask; this protocol is defined entirely in `recipes/openzfs/recipe.json` and
+the external `init.c`. A recipe without a `test` section fails before QEMU with
+guidance to use `run --cmd` or add a `test` section. A test run reuses existing
+build caches and boot-module caches where applicable.
 
-`--test-payload PATH` selects the external payload source (also accepted by
-`run` and `shell`, since they build the base rootfs). Without the flag, the
-`KERNEL_HARNESS_TEST_PAYLOAD` env var is used, then `test_payload` in
-`harness.local.json`; otherwise the command fails with instructions. The
-compiled helper is cached with an `init.stamp` digest of the payload path and
-content, so changing the payload recompiles it.
+`--test-payload PATH` selects the external payload source. Without the flag,
+`KERNEL_HARNESS_TEST_PAYLOAD` is used, then `test_payload` in
+`harness.local.json`. For payload test recipes (`test`) a payload is required
+and a missing one fails with instructions; `run`/`shell` compile and include the
+payload only when one is configured (the local OpenZFS config still provides
+it for convenience). The compiled helper is cached with an `init.stamp` digest
+of the payload path and content, so changing the payload recompiles it.
 
 `run` boots in `cmd` mode: it loads guest virtio/9p modules, configures
-networking, attempts to mount the 9p share, executes the command/script (the
-script is embedded in the initramfs, so `run` still works when 9p is missing),
-prints output, propagates the guest rc and powers off. `shell` boots in `shell`
-mode and provides serial root shell or SSH; on RHEL-family kernels without 9p
+networking, attempts to mount the 9p share, loads recipe modules from
+`/test/modules.conf` via the generic `/test/load-modules.sh` (in recipe order,
+honoring `load` flags and `params`), executes the command/script (embedded in
+the initramfs, so `run` still works when 9p is missing), prints output,
+propagates the guest rc and powers off. `shell` boots in `shell` mode and
+provides serial root shell or SSH; recipe modules are loaded before the shell
+ready message. Both warn generically when no built modules exist for the
+label. `test` does **not** run the generic loader so the external payload can
+load modules itself (avoiding double-load). On RHEL-family kernels without 9p
 modules, SSH and the guest agent still work while `/mnt/host` is unavailable.
 
 Guest base rootfs (per arch) contains:
@@ -550,20 +875,27 @@ Guest base rootfs (per arch) contains:
   `-s -g` dropbear options; amd64 rcS/rootfs behavior is unchanged),
 - qemu-guest-agent extracted from Debian `qemu-guest-agent` with its `ldd`
   closure (amd64 only; arm64 QGA is deferred and reported unavailable);
-- `/init` -> busybox; `/mnt/host` mountpoint; `/test/hb-affinity` from the
-external test payload (`init.c`); `/etc/zfs` and `/var/run/zfs`.
+- `/init` -> busybox; `/mnt/host` mountpoint; `/test/run.sh` (executes
+`/test/payload`); generic `/test/load-modules.sh`; recipe-specific `guest_dirs`
+(OpenZFS declares `/etc/zfs` and `/var/run/zfs`); `/test/payload` and
+`/test/<module basename>`/`/test/modules.conf` come from per-boot overlays.
 
 Kernel cmdline `hb_mode=` selects behavior in `/etc/init.d/rcS`: `test` runs
-`/test/run.sh` (default `exec /test/hb-affinity`) then powers off; `cmd` loads
-virtio/9p modules, configures networking, mounts 9p, runs `/test/cmd.sh`, then
-powers off; `shell` does the same plus SSH/guest agent and respawns `/bin/sh -l`
-on the arch console (`ttyS0`/`ttyAMA0`).
+`/test/run.sh` then powers off; `cmd` loads virtio/9p modules, configures
+networking, mounts 9p, loads recipe modules from `/test/modules.conf`, runs
+`/test/cmd.sh`, then powers off; `shell` does the same plus SSH/guest agent and
+respawns `/bin/sh -l` on the arch console (`ttyS0`/`ttyAMA0`).
 
-The external test payload (`init.c`, compiled as `/test/hb-affinity`) snapshots
-`/proc` before loading
-`/test/spl.ko` and `/test/zfs.ko`, loads them, then checks new `PPid == 2`
-threads (ignoring `kworker/` noise) against the expected mask passed on the
-kernel command line:
+Guest overlays from the build label copy each recipe module to
+`/test/<basename>` (preserving `spl.ko`/`zfs.ko` names) and generate
+`/test/modules.conf` with ordered lines `flag|name|file|params` (`load` or
+`skip`). `/test/load-modules.sh` runs `insmod /test/<file> <params>` for `load`
+lines in order and writes results to `/tmp/modules.load.log`. The external
+payload is a generic file at `/test/payload`; its protocol (cmdline tokens and
+output parsing) is declared by the recipe's `test` section. For OpenZFS the
+external `init.c` snapshots `/proc` before loading `/test/spl.ko` and
+`/test/zfs.ko`, loads them, then checks new `PPid == 2` threads (ignoring
+`kworker/` noise) against the expected mask passed on the kernel command line:
 
 - `hb_bind=0|1` sets `spl_taskq_thread_bind`
 - `hb_expect=0-1` is the housekeeping CPU set
@@ -580,8 +912,9 @@ QEMU/networking details:
   interface dynamically.
 - 9p: `-virtfs local,path=SHARE,mount_tag=host,security_model=none,id=hostshare`
   mounted at `/mnt/host` in `shell`/`cmd` modes. Default share is
-  `userland/<label>/root` if present, else `<data-dir>/share`; override with
-  `--share DIR` or `--userland LABEL`. When guest modules lack `9p` modules,
+  `userland/<label>/root` (legacy recipes) or
+  `userland/<recipe>/<label>/root` (other recipes) if present, else
+  `<data-dir>/share`; override with `--share DIR` or `--userland LABEL`. When guest modules lack `9p` modules,
   the `-virtfs` device is omitted, a warning explains the limitation, and
   `run`/`test`/SSH `shell` continue to work.
 - Guest agent: `virtio-serial-pci` + `virtserialport,name=org.qemu.guest_agent.0`
@@ -626,19 +959,34 @@ Closure behavior:
   `test` needs no share, `run` embeds the command in the initramfs, and `shell`
   remains usable over SSH/QGA.
 
-### ZFS userland build/export
+### Recipe userland build/export
 
-`userland` exports the repo at `--ref` (plus optional `--worktree-diff`), runs
+`userland` is driven by the selected recipe's optional `userland` section; a
+recipe without one fails clearly. For the OpenZFS recipe (`commands`), it
+exports the repo at `--ref` (plus optional `--worktree-diff`), runs
 `autogen.sh`, `configure --with-config=user [--enable-debug]`, `make`, and
-`make install DESTDIR=...` into `userland/<label>/root/` (once per label;
-`--force` rebuilds; `--keep-build` keeps sources). It then captures the `ldd`
-closure of `zpool`, `zfs`, `zdb`, and `zinject` into the exported tree,
-including the host loader at `lib64/ld-linux-x86-64.so.2` and required host libs
-(plus `libgcc_s.so.1`) under `lib/x86_64-linux-gnu/`. Wrapper scripts in `bin/`
-invoke the bundled loader with `--library-path`, and `env.sh` adds
-`$HB_ROOT/bin` to `PATH`. `userland` is **amd64-host-only**; on another host
-arch it fails with an explicit deferral error. Its manifest records `arch` for
-new exports.
+`make install DESTDIR=...` into the legacy path `userland/<label>/root/`
+(`legacy_userland_path: true`); other recipes use
+`userland/<recipe>/<label>/root/` and `kind: "hook"` is also supported. Once
+per label: existing legacy manifests without recipe fields are reused for the
+legacy-compatible recipe, otherwise recipe name/hash must match; `--force`
+rebuilds; `--keep-build` keeps sources.
+
+The recipe declares required outputs under `userland.binaries` (OpenZFS:
+`zpool`, `zfs`, `zdb`, `zinject`) and `userland.libraries` (`libzfs.so*`,
+`libzpool.so*`, `libnvpair.so*`, `libzfs_core.so*`); missing
+required outputs fail clearly. Core captures the `ldd` closure of the declared
+binaries into the exported tree, including the host loader at
+`lib64/ld-linux-x86-64.so.2` and required host libs (plus `libgcc_s.so.1`)
+under `lib/x86_64-linux-gnu/`. Wrapper scripts in `bin/` invoke the bundled
+loader with `--library-path`, and `env.sh` adds `$HB_ROOT/bin` to `PATH`.
+Recipe-declared `requires` entries (commands, header paths, libraries such as
+OpenZFS's `gcc`/`make`/`autoconf`/`automake`/`libtoolize`, `uuid-dev`,
+`zlib1g-dev`, `libblkid-dev`, `libudev-dev`, `libssl-dev`, `libtirpc-dev`,
+`libaio-dev`, `libelf-dev`) are checked before building with exact missing
+package names. `userland` is **amd64-host-only**; on another host arch it fails
+with an explicit deferral error. Its manifest records `arch`, `recipe`
+(name/hash/kind), declared outputs and host libs.
 
 ```sh
 $K userland patched --worktree-diff
@@ -659,10 +1007,13 @@ $K run ubuntu-24.04-ga-amd64-6.8.0-163-generic --label phase8 --userland patched
 
 No per-kernel duplication is needed: host glibc/libs run on guest kernels 5.10+
 on amd64. `zpool`/`zdb` use the loaded `/dev/zfs`; `/etc/zfs` and `/var/run/zfs`
-exist in the guest rootfs (an absent `/etc/zfs/zpool.cache` only produces a
-harmless warning for some `zdb` invocations). Sharing an amd64 export with an
-arm64 guest is rejected with a clear diagnostic (arm64 userland export is
-deferred); an explicit `--share <dir>` can still be passed.
+are created in the guest initramfs from the OpenZFS recipe's `guest_dirs` (an
+absent `/etc/zfs/zpool.cache` only produces a harmless warning for some `zdb`
+invocations). The OpenZFS `run` example above loads modules itself with
+`insmod`; `run`/`shell` also auto-load recipe modules via `/test/modules.conf`
+(when the generic loader runs) so `/proc/modules` already lists them. Sharing
+an amd64 export with an arm64 guest is rejected with a clear diagnostic (arm64
+userland export is deferred); an explicit `--share <dir>` can still be passed.
 
 ## Cache, refresh, replacement, prune and locking semantics
 
@@ -873,7 +1224,8 @@ unchanged):
   expired index/non-removal/idempotence; lock timeout error and concurrent
   same-identity fetch serialization.
 - **Clean/pin/unpublished prune (Phase B fixture/temp tests):** 23 stdlib tests
-  run with `python3 -B -m unittest discover -s tests -v` in temp data dirs:
+  (part of the current 37-test suite) run with
+  `python3 -B -m unittest discover -s tests -v` in temp data dirs:
   every `clean` scope dry-run/prompt/actual, filters/`--older-than`, custom and
   pinned behavior, `clean all` SSH-key/pin flag combinations, escaping-symlink
   and dangerous-root safety, active-guest/held-lock refusal, PID/lock-safe
@@ -882,6 +1234,29 @@ unchanged):
   `prune --unpublished` online-cache/offline/stale-cache/missing/corrupt/
   unavailable/zero-candidate behavior. Real data inventory hash was unchanged
   by read-only fetch-reuse and manifest-path checks.
+- **Recipes (Phase C fixture/temp tests):** 14 standard-library tests in
+  `tests/test_recipes.py` run in temp data dirs (no network, no real-data
+  mutation) and cover recipe loading/hash/selection (flag/env/local config,
+  clear no-recipe error), static validation errors (JSON/schema/name, unknown
+  kind/fields, placeholders, unsafe paths, hooks, modules, userland, test
+  spec, requires, guest dirs), commands placeholders/env/debug args/stage and
+  cwd confinement, kbuild argv/env generation, hook env ABI and execution,
+  module output resolution/glob/ELF arch/vermagic/staging, build cache/recipe
+  hash/legacy manifest compatibility and recipe-qualified paths, userland
+  output discovery/wrappers/requires/cache/legacy path, test spec cmdline/
+  parse/mode config/payload-required semantics, guest overlays/modules.conf/
+  guest dirs/module ordering, source contract validation, nested clean
+  builds/userland paths, and a core scan ensuring no OpenZFS-specific
+  identifiers remain in `kernel-harness.py`. Live validation:
+  `build bookworm-6.1.0-50 --label patched` printed `cached build` via the
+  OpenZFS recipe; `userland patched` printed `cached userland`; `test
+  bookworm-6.1.0-50 --label patched --mode isolcpus --bind 0` passed through
+  the external payload (`HB_RESULT PASS threads=12 bind=0 expect=0-1
+  check=exact`); a full OpenZFS recipe `commands` build (`--recipe openzfs
+  --label phasec-openzfs --jobs 8`) built valid `spl.ko`/`zfs.ko` (then removed);
+  a generic `example-kbuild` module built against bookworm, loaded in QEMU via
+  `/test/modules.conf` (`loaded example_kbuild (example_kbuild.ko)`) and
+  appeared in `/proc/modules`; all temp build/log outputs were removed.
 - **Arm64 live builds/boots (follow-up after installing arm64 prerequisites):**
   using temp data dir `/tmp/kernel-harness-arm64-live/data` and
   `--ref cpu-isolation --no-debug --jobs 4`:
@@ -960,7 +1335,7 @@ Blocked/skipped and explicit limitations:
   sources are skipped, never assumed unpublished.
 - **Clean filters/archives:** `clean` removes selected runtime data categories
   only (never repo source, tests, recipes, `.git`, `harness.local.json` or
-  unknown files under `data/`); `clean kernels`/`clean all` remove custom
+  unknown files under `data/`; nested recipe build/userland paths are handled); `clean kernels`/`clean all` remove custom
   extractions as explicitly requested kernel data, while pinned kernels and
   SSH keys are preserved by default (`--include-pinned`/`--include-ssh-keys`
   explicitly override). See [Clean](#clean).
@@ -1028,13 +1403,13 @@ $K clean all --yes --include-pinned --include-ssh-keys
 | Scope | Removes (known paths only) | Notes |
 |---|---|---|
 | `logs` | `logs/` contents and directory | Serial/QEMU logs; filters kernel/label/identity/flavor/older-than. |
-| `builds` | `build/` label directories/contents and empty build dirs | Never deletes kernels; filters kernel/label/identity/flavor/older-than. |
+| `builds` | `build/` label directories/contents (legacy `<id>/<label>` and recipe-qualified `<id>/<recipe>/<label>`) and empty build dirs | Never deletes kernels; filters kernel/label/identity/flavor/older-than (`--label` matches the final label component in nested recipe paths). |
 | `kernels` | `kernels/<id>` extraction dirs (root, vmlinuz, manifest, boot-modules) | Pinned kernels skipped unless `--include-pinned`; custom extractions are kernels and are removed when selected; builds/logs/userland preserved. |
 | `packages` | `cache/pkgs/`, legacy `cache/debs/`, `.part` package partials | Downloaded packages only; filters distro/release/arch/older-than. |
 | `images` | Derived/cache images: `cache/{init,init.stamp,busybox,dropbear,qga,rootfs,rootfs.stamp}`, `cache/arm64/...` equivalents, `cache/boot-images/`, `cache/tool-libs/` | Never kernels/builds/indexes/meta/packages/SSH/locks; `--arch` selects arch-specific cache entries (`boot-images` is arm64-derived; shared `tool-libs` is removed only when no `--arch` filter is given); older-than uses each known path’s own mtime. |
 | `indexes` | `cache/index/`, `cache/meta/` | Forces metadata refresh next time; filters distro/release/stream/arch/older-than. |
 | `temp` | `cache/tmp/` entries, `.part`/temporary files, unlocked stale lock files in `cache/locks/` | PID/lock safe: entries encoding a live PID or held by an active `fcntl.flock` lock are skipped and reported; active temp/locks are never removed. |
-| `userland` | `userland/` export labels/dir | Filters label/older-than. |
+| `userland` | `userland/` export labels/dir (legacy `<label>` and nested `<recipe>/<label>`) | Filters label/older-than; empty recipe containers are pruned. |
 | `run` | `run/` state JSON and QGA/QMP sockets | Refuses if any detached guest state has a live PID (`stop` first). |
 | `share` | `share/` fallback 9p directory | Explicit scope; prints a warning that non-harness files may exist. |
 | `ssh` | `cache/ssh/` harness SSH keys | Explicit opt-in; also removable via `clean all --include-ssh-keys`. |
@@ -1057,8 +1432,9 @@ $K clean all --yes --include-pinned --include-ssh-keys
   directory names match directly as a kernel-prefix fallback when the kernel
   directory is gone.
 - **`--label LABEL` (logs/builds/userland):** repeatable exact build/export
-  label match; for logs the label portion after the kernel prefix is matched
-  (`<label>.log` or `<label>-...`).
+  label match; for builds/userland it matches the final label directory in both
+  legacy and recipe-qualified nested paths; for logs the label portion after
+  the kernel prefix is matched (`<label>.log` or `<label>-...`).
 - **`--older-than DURATION`:** selects only entries whose own `lstat` mtime is
   older than the duration; accepts seconds or `s`/`m`/`h`/`d`/`w` suffixes
   (for example `3600`, `24h`, `7d`). Applies to individual log files, build
@@ -1068,7 +1444,7 @@ $K clean all --yes --include-pinned --include-ssh-keys
   a newer/older file decision.
 - **Safety:** every target is verified to be inside the configured data dir.
   Dangerous data roots (`/`, `/home`, home directories, repo/source roots,
-  ancestors of the repo, repo source paths, `.git`/`harness.py`/OpenZFS-like
+  ancestors of the repo, repo source paths, `.git`/`harness.py`/recipe-like
   roots) are refused. Symlinks are never followed out of the data dir:
   escaping symlinks/targets are skipped and reported, and internal symlinks are
   unlinked without following. `clean` refuses when a detached guest is alive

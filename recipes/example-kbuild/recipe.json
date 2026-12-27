@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "example-kbuild",
+  "description": "Example out-of-tree kernel module (kbuild template)",
+  "source": {
+    "kind": "local",
+    "dir": "src"
+  },
+  "build": {
+    "kind": "kbuild",
+    "make_args": [
+      "V=0"
+    ]
+  },
+  "modules": [
+    {
+      "name": "example_kbuild",
+      "path": "example_kbuild.ko",
+      "load": true,
+      "params": [
+        "greeting=hello_harness"
+      ]
+    }
+  ]
+}

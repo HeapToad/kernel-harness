@@ -5,17 +5,23 @@ Reusable direct-kernel QEMU test harness.
 
 Fetches individual kernel/header packages from Debian, Ubuntu, Fedora,
 AlmaLinux, RockyLinux and optionally configured RHEL repositories (not cloud
-images), builds OpenZFS kernel modules against those headers on the host, and
-boots the kernel with a tiny initramfs in QEMU to validate CPU isolation masks.
-Supports amd64 and arm64.
+images), builds recipe-declared kernel modules against those headers on the
+host, and boots the kernel with a tiny initramfs in QEMU. Supports amd64 and
+arm64.
+
+Recipes are drop-in directories under recipes/<name>/ with a recipe.json
+manifest defining project-specific build, module, userland and test details.
+Select one with --recipe NAME, KERNEL_HARNESS_RECIPE, or default_recipe in
+harness.local.json.
 
 Runtime data (downloads, extracted kernels, builds, logs) lives under this
 repository's data/ directory by default and can be overridden with
 KERNEL_HARNESS_DIR or --data-dir.
 
-The guest test payload (init.c) is external to this repository. Provide it
-with --test-payload PATH, KERNEL_HARNESS_TEST_PAYLOAD, or a "test_payload"
-key in harness.local.json next to this script.
+An optional external guest test payload (C source) is configured with
+--test-payload PATH, KERNEL_HARNESS_TEST_PAYLOAD, or a "test_payload" key in
+harness.local.json next to this script. Recipes with a payload test section
+require it; shell/run use it when configured.
 """
 
 import argparse
@@ -25,6 +31,7 @@ import contextlib
 import datetime
 import errno
 import fcntl
+import fnmatch
 import functools
 import gzip
 import hashlib
@@ -51,6 +58,7 @@ from collections import namedtuple
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+RECIPES_DIR = SCRIPT_DIR / "recipes"
 LOCAL_CONFIG_PATH = SCRIPT_DIR / "harness.local.json"
 DEFAULT_DATA = Path(os.environ.get(
     "KERNEL_HARNESS_DIR", SCRIPT_DIR / "data")).expanduser()
@@ -81,9 +89,9 @@ PKG_PREFIXES = (
 )
 EXTRA_PKGS = (
     "libc6", "libelf1t64", "busybox-static", "dropbear-bin",
-    "qemu-guest-agent", "zfsutils-linux",
+    "qemu-guest-agent",
 )
-UA = "openzfs-kernel-harness/1"
+UA = "kernel-harness/2"
 
 DROPBEAR_VERSION = "2022.83"
 DROPBEAR_URL = (
@@ -1618,13 +1626,28 @@ def kernel_alias_ids(ref):
     return out
 
 
-def resolve_build_dir(data_dir, ref, label):
+def resolve_build_dir(data_dir, ref, label, recipe=None):
     base = Path(data_dir) / "build"
+    legacy = recipe is None or bool(recipe.get("legacy_build_path"))
+    recipe_name = None if legacy else recipe["name"]
     for cid in kernel_alias_ids(ref):
-        path = base / cid / label
+        path = base / cid
+        if recipe_name:
+            path = path / recipe_name
+        path = path / label
         if path.exists():
             return path
-    return base / ref.id / label
+    base_path = base / ref.id
+    if recipe_name:
+        base_path = base_path / recipe_name
+    return base_path / label
+
+
+def resolve_userland_dir(data_dir, recipe, label):
+    base = Path(data_dir) / "userland"
+    if recipe is not None and not recipe.get("legacy_userland_path"):
+        return base / recipe["name"] / label
+    return base / label
 
 
 def resolve_state_file(data_dir, ref, arg=None):
@@ -9569,6 +9592,16 @@ def _clean_collect_logs(plan, root, filters, catalog, allowed_names):
                          cleanup_root=lroot)
 
 
+def _clean_is_recipe_container(path, recipe_names):
+    if not path.is_dir() or path.is_symlink():
+        return False
+    if path.name not in recipe_names:
+        return False
+    if (path / "manifest.json").exists() or (path / "modules").exists():
+        return False
+    return True
+
+
 def _clean_collect_builds(plan, root, filters, catalog, allowed_names):
     broot = root / "build"
     if not (broot.exists() or broot.is_symlink()):
@@ -9579,6 +9612,7 @@ def _clean_collect_builds(plan, root, filters, catalog, allowed_names):
     if broot.is_symlink() or not broot.is_dir():
         _clean_add_entry(plan, root, broot, "builds")
         return
+    recipe_names = set(list_recipe_names())
     for kd in sorted(broot.iterdir(), key=lambda p: p.name):
         if not kd.is_dir() or kd.is_symlink():
             continue
@@ -9595,6 +9629,31 @@ def _clean_collect_builds(plan, root, filters, catalog, allowed_names):
             if not _clean_kernel_meta_matches(entry["km"], filters):
                 continue
         for ld in sorted(kd.iterdir(), key=lambda p: p.name):
+            if _clean_is_recipe_container(ld, recipe_names):
+                nested = [nd for nd in sorted(ld.iterdir(),
+                                              key=lambda p: p.name)
+                          if nd.is_dir() and not nd.is_symlink()]
+                if not nested:
+                    if filters["labels"]:
+                        continue
+                    if not _clean_older_ok(ld, filters["older_than"]):
+                        continue
+                    _clean_add_entry(
+                        plan, root, ld,
+                        f"build {kid}/{ld.name} (recipe build)",
+                        cleanup_root=broot)
+                    continue
+                for nd in nested:
+                    label = nd.name
+                    if filters["labels"] and label not in filters["labels"]:
+                        continue
+                    if not _clean_older_ok(nd, filters["older_than"]):
+                        continue
+                    _clean_add_entry(
+                        plan, root, nd,
+                        f"build {kid}/{ld.name}/{label}",
+                        cleanup_root=broot)
+                continue
             label = ld.name
             if filters["labels"] and label not in filters["labels"]:
                 continue
@@ -10067,9 +10126,35 @@ def _clean_collect_userland(plan, root, filters):
     if uroot.is_symlink() or not uroot.is_dir():
         _clean_add_entry(plan, root, uroot, "userland")
         return
+    recipe_names = set(list_recipe_names())
     for bad in _clean_scan_escaping(root, uroot):
         _clean_skip(plan, bad, "symlink escapes data directory")
     for child in sorted(uroot.iterdir(), key=lambda p: p.name):
+        if _clean_is_recipe_container(child, recipe_names) and \
+                not (child / "root").exists():
+            nested = [nd for nd in sorted(child.iterdir(),
+                                          key=lambda p: p.name)
+                      if nd.is_dir() and not nd.is_symlink()]
+            if not nested:
+                if filters["labels"]:
+                    continue
+                if not _clean_older_ok(child, filters["older_than"]):
+                    continue
+                _clean_add_entry(plan, root, child,
+                                 f"userland {child.name} (recipe export)",
+                                 cleanup_root=uroot)
+                continue
+            for nd in nested:
+                label = nd.name
+                if filters["labels"] and label not in filters["labels"]:
+                    continue
+                if not _clean_older_ok(nd, filters["older_than"]):
+                    continue
+                _clean_add_entry(
+                    plan, root, nd,
+                    f"userland {child.name}/{label}",
+                    cleanup_root=uroot)
+            continue
         if filters["labels"] and child.name not in filters["labels"]:
             continue
         if not _clean_older_ok(child, filters["older_than"]):
@@ -10632,11 +10717,687 @@ def cmd_unpin(args):
         print(f"not pinned: {ref.dir}")
 
 
-def _looks_like_openzfs_repo(path):
+# ---------------------------------------------------------------------------
+# Recipes: drop-in JSON manifests under recipes/<name>/recipe.json with
+# optional executable hook scripts.
+# ---------------------------------------------------------------------------
+
+RECIPE_SCHEMA = 1
+RECIPE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+RECIPE_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+RECIPE_HOOK_KEYS = ("script", "hook")
+RECIPE_BUILD_PLACEHOLDERS = frozenset({
+    "linux_src", "linux_obj", "src", "build_dir", "jobs", "arch",
+    "cross_compile", "kernel_cc", "kernel_ld", "kernel_release",
+    "debug_args",
+})
+RECIPE_USERLAND_PLACEHOLDERS = frozenset({
+    "src", "build_dir", "jobs", "destdir", "arch", "kernel_cc",
+    "debug_args",
+})
+RECIPE_TEST_CMDLINE_PLACEHOLDERS = frozenset({
+    "bind", "expect", "check", "isolated", "mode", "cpus", "loglevel",
+})
+RECIPE_TEST_MODE_PLACEHOLDERS = frozenset({"isolated", "cpus", "mode"})
+
+
+def _recipe_bad_name(name):
+    return (not isinstance(name, str) or not name or
+            name in (".", "..") or not RECIPE_NAME_RE.match(name))
+
+
+def _recipe_safe_relpath(value, where, errors, allow_glob=True):
+    if not isinstance(value, str) or not value:
+        errors.append(f"{where} must be a non-empty string")
+        return False
+    if value.startswith("/") or os.path.isabs(value):
+        errors.append(f"{where} must be a relative path: '{value}'")
+        return False
+    parts = value.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        errors.append(f"{where} has an unsafe path component: '{value}'")
+        return False
+    if not allow_glob and any(ch in value for ch in "*?["):
+        errors.append(f"{where} must not contain glob characters: "
+                      f"'{value}'")
+        return False
+    return True
+
+
+def _recipe_glob_has_chars(value):
+    return any(ch in value for ch in "*?[")
+
+
+def _recipe_placeholders_in(value, where, errors, allowed):
+    if isinstance(value, str):
+        for m in RECIPE_PLACEHOLDER_RE.finditer(value):
+            if m.group(1) not in allowed:
+                errors.append(f"unknown placeholder {{{m.group(1)}}} "
+                              f"in {where}")
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            _recipe_placeholders_in(item, f"{where}[{i}]", errors, allowed)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _recipe_placeholders_in(item, f"{where}.{key}", errors, allowed)
+
+
+def _recipe_validate_env(env, where, errors, allowed):
+    if env is None:
+        return
+    if not isinstance(env, dict):
+        errors.append(f"{where} must be an object of string values")
+        return
+    for key, value in env.items():
+        if not isinstance(key, str) or not key or "=" in key:
+            errors.append(f"{where} has an invalid variable name")
+        if not isinstance(value, str):
+            errors.append(f"{where}.{key} must be a string")
+    _recipe_placeholders_in(env, where, errors, allowed)
+
+
+def _recipe_validate_steps(steps, where, errors, allowed, allow_stage):
+    if not isinstance(steps, list) or not steps:
+        errors.append(f"{where} must be a non-empty list of steps")
+        return
+    for i, step in enumerate(steps):
+        w = f"{where}[{i}]"
+        if isinstance(step, list):
+            argv = step
+        elif isinstance(step, dict):
+            allowed_keys = {"argv", "env", "cwd"}
+            if allow_stage:
+                allowed_keys.add("stage")
+            extra = sorted(set(step) - allowed_keys)
+            if extra:
+                errors.append(f"{w} has unknown field(s): "
+                              f"{', '.join(extra)}")
+            if not isinstance(step.get("argv"), list):
+                errors.append(f"{w}.argv must be a list of strings")
+                continue
+            argv = step["argv"]
+            _recipe_validate_env(step.get("env"), f"{w}.env", errors,
+                                 allowed)
+            if "cwd" in step:
+                cwd = step["cwd"]
+                if not isinstance(cwd, str) or not cwd:
+                    errors.append(f"{w}.cwd must be a non-empty string")
+                else:
+                    _recipe_placeholders_in(cwd, f"{w}.cwd", errors,
+                                            allowed)
+            if allow_stage and "stage" in step:
+                if step["stage"] not in ("configure", "make"):
+                    errors.append(f"{w}.stage must be 'configure' or "
+                                  f"'make'")
+        else:
+            errors.append(f"{w} must be an argv array or object")
+            continue
+        if not argv:
+            errors.append(f"{w} argv must not be empty")
+            continue
+        for j, arg in enumerate(argv):
+            if not isinstance(arg, str):
+                errors.append(f"{w}.argv[{j}] must be a string")
+        _recipe_placeholders_in(argv, f"{w}.argv", errors, allowed)
+
+
+def _recipe_validate_debug_args(value, where, errors, allowed):
+    if value is None:
+        return
+    if not isinstance(value, list) or any(
+            not isinstance(x, str) for x in value):
+        errors.append(f"{where} must be a list of strings")
+        return
+    _recipe_placeholders_in(value, where, errors, allowed)
+
+
+def _recipe_hook_path(section, rdir, where, errors):
+    present = [k for k in RECIPE_HOOK_KEYS if k in section]
+    if len(present) != 1:
+        errors.append(f"{where} must define exactly one of 'script' or "
+                      f"'hook'")
+        return None
+    key = present[0]
+    rel = section[key]
+    if not _recipe_safe_relpath(rel, f"{where}.{key}", errors,
+                                allow_glob=False):
+        return None
+    path = Path(rdir) / rel
+    try:
+        real = path.resolve()
+        real.relative_to(Path(rdir).resolve())
+    except (OSError, ValueError):
+        errors.append(f"{where}.{key} escapes the recipe directory: "
+                      f"'{rel}'")
+        return None
+    if not path.is_file():
+        errors.append(f"{where}.{key} script does not exist: {path}")
+        return None
+    if not os.access(str(path), os.X_OK):
+        errors.append(f"{where}.{key} script is not executable: {path}")
+        return None
+    return path
+
+
+def _recipe_validate_requires(value, where, errors):
+    if value is None:
+        return
+    if not isinstance(value, dict):
+        errors.append(f"{where} must be an object")
+        return
+    extra = sorted(set(value) - {"commands", "paths", "libs"})
+    if extra:
+        errors.append(f"{where} has unknown field(s): {', '.join(extra)}")
+    for kind in ("commands", "paths", "libs"):
+        entries = value.get(kind)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            errors.append(f"{where}.{kind} must be a list")
+            continue
+        field = {"commands": "name", "paths": "path",
+                 "libs": "name"}[kind]
+        for i, entry in enumerate(entries):
+            w = f"{where}.{kind}[{i}]"
+            if isinstance(entry, str):
+                if not entry:
+                    errors.append(f"{w} must not be empty")
+                continue
+            if not isinstance(entry, dict):
+                errors.append(f"{w} must be a string or object")
+                continue
+            unknown = sorted(set(entry) - {field, "package"})
+            if unknown:
+                errors.append(f"{w} has unknown field(s): "
+                              f"{', '.join(unknown)}")
+            v = entry.get(field)
+            if not isinstance(v, str) or not v:
+                errors.append(f"{w}.{field} must be a non-empty string")
+            pkg = entry.get("package")
+            if pkg is not None and (not isinstance(pkg, str) or not pkg):
+                errors.append(f"{w}.package must be a non-empty string")
+
+
+def _recipe_validate_source(source, rdir, errors):
+    if source is None:
+        return
+    if not isinstance(source, dict):
+        errors.append("source must be an object")
+        return
+    extra = sorted(set(source) - {"kind", "required_paths", "dir"})
+    if extra:
+        errors.append(f"source has unknown field(s): {', '.join(extra)}")
+    kind = source.get("kind", "git")
+    if kind not in ("git", "local"):
+        errors.append("source.kind must be 'git' or 'local'")
+        return
+    rpaths = source.get("required_paths")
+    if rpaths is not None:
+        if not isinstance(rpaths, list):
+            errors.append("source.required_paths must be a list")
+        else:
+            for i, item in enumerate(rpaths):
+                _recipe_safe_relpath(item, f"source.required_paths[{i}]",
+                                     errors, allow_glob=False)
+    if kind == "local":
+        if "dir" not in source:
+            errors.append("source.kind 'local' requires source.dir")
+        else:
+            if _recipe_safe_relpath(source["dir"], "source.dir", errors,
+                                    allow_glob=False):
+                d = Path(rdir) / source["dir"]
+                if not d.is_dir():
+                    errors.append(f"source.dir does not exist or is not "
+                                  f"a directory: {d}")
+    elif "dir" in source:
+        errors.append("source.dir is only valid with source.kind 'local'")
+
+
+def _recipe_validate_modules(modules, errors):
+    if not isinstance(modules, list) or not modules:
+        errors.append("modules must be a non-empty list")
+        return
+    names = set()
+    fixed_basenames = {}
+    for i, mod in enumerate(modules):
+        w = f"modules[{i}]"
+        if not isinstance(mod, dict):
+            errors.append(f"{w} must be an object")
+            continue
+        extra = sorted(set(mod) - {"name", "path", "paths", "load",
+                                   "params"})
+        if extra:
+            errors.append(f"{w} has unknown field(s): {', '.join(extra)}")
+        name = mod.get("name")
+        if _recipe_bad_name(name):
+            errors.append(f"{w}.name must be a simple identifier")
+        elif name in names:
+            errors.append(f"duplicate module name '{name}'")
+        else:
+            names.add(name)
+        has_path = "path" in mod
+        has_paths = "paths" in mod
+        if has_path == has_paths:
+            errors.append(f"{w} must define exactly one of 'path' or "
+                          f"'paths'")
+        else:
+            pats = mod["path"] if has_path else mod.get("paths")
+            if has_path and not isinstance(pats, str):
+                errors.append(f"{w}.path must be a string")
+            elif not has_path and (not isinstance(pats, list) or not pats):
+                errors.append(f"{w}.paths must be a non-empty list")
+            else:
+                plist = pats if isinstance(pats, list) else [pats]
+                for j, pat in enumerate(plist):
+                    pw = f"{w}.{'path' if has_path else f'paths[{j}]'}"
+                    if _recipe_safe_relpath(pat, pw, errors):
+                        if not _recipe_glob_has_chars(pat):
+                            base = Path(pat).name
+                            if base in fixed_basenames and \
+                                    fixed_basenames[base] != name:
+                                errors.append(
+                                    f"duplicate module output basename "
+                                    f"'{base}'")
+                            fixed_basenames[base] = name
+        load = mod.get("load", True)
+        if not isinstance(load, bool):
+            errors.append(f"{w}.load must be a boolean")
+        params = mod.get("params", [])
+        if not isinstance(params, list) or any(
+                not isinstance(x, str) or not x for x in params):
+            errors.append(f"{w}.params must be a list of strings")
+
+
+def _recipe_validate_userland(userland, rdir, errors):
+    if userland is None:
+        return
+    if not isinstance(userland, dict):
+        errors.append("userland must be an object")
+        return
+    allowed = {"kind", "steps", "env", "script", "hook", "debug_args",
+               "binaries", "libraries", "requires"}
+    extra = sorted(set(userland) - allowed)
+    if extra:
+        errors.append(f"userland has unknown field(s): {', '.join(extra)}")
+    kind = userland.get("kind")
+    if kind not in ("commands", "hook"):
+        errors.append("userland.kind must be 'commands' or 'hook'")
+    if kind == "commands":
+        if any(k in userland for k in RECIPE_HOOK_KEYS):
+            errors.append("build/userland hook script is not allowed with "
+                          "kind 'commands'")
+        _recipe_validate_steps(userland.get("steps"), "userland.steps",
+                               errors, RECIPE_USERLAND_PLACEHOLDERS,
+                               allow_stage=False)
+    elif kind == "hook":
+        if "steps" in userland:
+            errors.append("userland.steps is not allowed with kind 'hook'")
+        _recipe_hook_path(userland, rdir, "userland", errors)
+    _recipe_validate_env(userland.get("env"), "userland.env", errors,
+                         RECIPE_USERLAND_PLACEHOLDERS)
+    _recipe_validate_debug_args(userland.get("debug_args"),
+                                "userland.debug_args", errors,
+                                RECIPE_USERLAND_PLACEHOLDERS)
+    bins = userland.get("binaries")
+    if not isinstance(bins, list) or not bins:
+        errors.append("userland.binaries must be a non-empty list")
+    else:
+        for i, item in enumerate(bins):
+            _recipe_safe_relpath(item, f"userland.binaries[{i}]", errors)
+    libs = userland.get("libraries", [])
+    if not isinstance(libs, list):
+        errors.append("userland.libraries must be a list")
+    else:
+        for i, pat in enumerate(libs):
+            if not isinstance(pat, str) or not pat or "/" in pat:
+                errors.append(f"userland.libraries[{i}] must be a "
+                              f"non-empty basename glob")
+    _recipe_validate_requires(userland.get("requires"),
+                              "userland.requires", errors)
+
+
+def _recipe_validate_build(build, rdir, errors):
+    if not isinstance(build, dict):
+        errors.append("build must be an object")
+        return
+    kind = build.get("kind")
+    allowed = {"kind", "steps", "env", "make_args", "src_subdir",
+               "script", "hook", "debug_args"}
+    extra = sorted(set(build) - allowed)
+    if extra:
+        errors.append(f"build has unknown field(s): {', '.join(extra)}")
+    if kind not in ("commands", "kbuild", "hook"):
+        errors.append("build.kind must be 'commands', 'kbuild' or 'hook'")
+        return
+    _recipe_validate_env(build.get("env"), "build.env", errors,
+                         RECIPE_BUILD_PLACEHOLDERS)
+    _recipe_validate_debug_args(build.get("debug_args"),
+                                "build.debug_args", errors,
+                                RECIPE_BUILD_PLACEHOLDERS)
+    if kind == "commands":
+        _recipe_validate_steps(build.get("steps"), "build.steps", errors,
+                               RECIPE_BUILD_PLACEHOLDERS, allow_stage=True)
+        for key in ("make_args", "src_subdir"):
+            if key in build:
+                errors.append(f"build.{key} is only valid with kind "
+                              f"'kbuild'")
+        if any(k in build for k in RECIPE_HOOK_KEYS):
+            errors.append("build script is only valid with kind 'hook'")
+    elif kind == "kbuild":
+        if "steps" in build:
+            errors.append("build.steps is not allowed with kind 'kbuild'; "
+                          "use make_args")
+        if any(k in build for k in RECIPE_HOOK_KEYS):
+            errors.append("build script is only valid with kind 'hook'")
+        if "src_subdir" in build:
+            _recipe_safe_relpath(build["src_subdir"], "build.src_subdir",
+                                 errors, allow_glob=False)
+        margs = build.get("make_args", [])
+        if not isinstance(margs, list) or any(
+                not isinstance(x, str) for x in margs):
+            errors.append("build.make_args must be a list of strings")
+        else:
+            _recipe_placeholders_in(margs, "build.make_args", errors,
+                                    RECIPE_BUILD_PLACEHOLDERS)
+    elif kind == "hook":
+        _recipe_hook_path(build, rdir, "build", errors)
+        for key in ("steps", "make_args", "src_subdir"):
+            if key in build:
+                errors.append(f"build.{key} is not allowed with kind "
+                              f"'hook'")
+
+
+def _recipe_validate_test(test, errors):
+    if test is None:
+        return
+    if not isinstance(test, dict):
+        errors.append("test must be an object")
+        return
+    allowed = {"kind", "modes", "default_mode", "cmdline",
+               "check_by_bind", "default_check", "bind_choices",
+               "default_bind", "parse"}
+    extra = sorted(set(test) - allowed)
+    if extra:
+        errors.append(f"test has unknown field(s): {', '.join(extra)}")
+    if test.get("kind") != "payload":
+        errors.append("test.kind must be 'payload' (unsupported test "
+                      "kind)")
+        return
+    modes = test.get("modes")
+    mode_names = []
+    if not isinstance(modes, dict) or not modes:
+        errors.append("test.modes must be a non-empty object")
+    else:
+        for name, spec in modes.items():
+            w = f"test.modes.{name}"
+            if not isinstance(name, str) or not name:
+                errors.append("test.modes keys must be non-empty strings")
+                continue
+            mode_names.append(name)
+            if not isinstance(spec, dict):
+                errors.append(f"{w} must be an object")
+                continue
+            mex = sorted(set(spec) - {"arg", "isolate", "config"})
+            if mex:
+                errors.append(f"{w} has unknown field(s): "
+                              f"{', '.join(mex)}")
+            arg = spec.get("arg")
+            if arg is not None and not isinstance(arg, str):
+                errors.append(f"{w}.arg must be a string or null")
+            elif isinstance(arg, str):
+                _recipe_placeholders_in(arg, f"{w}.arg", errors,
+                                        RECIPE_TEST_MODE_PLACEHOLDERS)
+            iso = spec.get("isolate", True)
+            if not isinstance(iso, bool):
+                errors.append(f"{w}.isolate must be a boolean")
+            cfg = spec.get("config", [])
+            if not isinstance(cfg, list) or any(
+                    not isinstance(s, str) or
+                    not re.match(r"^CONFIG_[A-Za-z0-9_]+$", s)
+                    for s in cfg):
+                errors.append(f"{w}.config must be a list of CONFIG_* "
+                              f"symbols")
+    dflt = test.get("default_mode")
+    if not isinstance(dflt, str) or dflt not in mode_names:
+        errors.append("test.default_mode must name a mode in test.modes")
+    cmdline = test.get("cmdline")
+    cmdline_ok = isinstance(cmdline, list) and bool(cmdline) and all(
+        isinstance(x, str) and x for x in cmdline)
+    if not cmdline_ok:
+        errors.append("test.cmdline must be a non-empty list of strings")
+    else:
+        _recipe_placeholders_in(cmdline, "test.cmdline", errors,
+                                RECIPE_TEST_CMDLINE_PLACEHOLDERS)
+        if any("{check}" in item for item in cmdline) and not (
+                isinstance(test.get("default_check"), str) and
+                test.get("default_check")):
+            errors.append("test.default_check is required when test.cmdline "
+                          "uses {check}")
+    cbb = test.get("check_by_bind")
+    if cbb is not None:
+        if not isinstance(cbb, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str) or not v
+                for k, v in cbb.items()):
+            errors.append("test.check_by_bind must map bind values to "
+                          "non-empty strings")
+    if "default_check" in test and (
+            not isinstance(test["default_check"], str) or
+            not test["default_check"]):
+        errors.append("test.default_check must be a non-empty string")
+    choices = test.get("bind_choices", [0])
+    if not isinstance(choices, list) or not choices or any(
+            isinstance(x, bool) or not isinstance(x, int) for x in choices):
+        errors.append("test.bind_choices must be a non-empty list of "
+                      "integers")
+        choices = [0]
+    dbind = test.get("default_bind", choices[0])
+    if isinstance(dbind, bool) or dbind not in choices:
+        errors.append("test.default_bind must be one of bind_choices")
+    parse = test.get("parse")
+    if not isinstance(parse, dict):
+        errors.append("test.parse must be an object")
+        return
+    pex = sorted(set(parse) - {
+        "kernel_prefix", "result_prefix", "thread_prefix", "mask_regex",
+        "pass_prefix", "result_missing"})
+    if pex:
+        errors.append(f"test.parse has unknown field(s): "
+                      f"{', '.join(pex)}")
+    for key in ("kernel_prefix", "result_prefix", "thread_prefix",
+                "mask_regex", "pass_prefix"):
+        if not isinstance(parse.get(key), str) or not parse.get(key):
+            errors.append(f"test.parse.{key} must be a non-empty string")
+    if isinstance(parse.get("mask_regex"), str) and parse["mask_regex"]:
+        try:
+            compiled = re.compile(parse["mask_regex"])
+            if compiled.groups < 1:
+                errors.append("test.parse.mask_regex must contain a "
+                              "capturing group")
+        except re.error as e:
+            errors.append(f"test.parse.mask_regex is invalid: {e}")
+    if "result_missing" in parse and (
+            not isinstance(parse["result_missing"], str) or
+            not parse["result_missing"]):
+        errors.append("test.parse.result_missing must be a non-empty "
+                      "string")
+
+
+def recipe_errors(data, rdir, expected_name=None):
+    errors = []
+    if not isinstance(data, dict):
+        return ["recipe.json must contain a JSON object"]
+    allowed = {"schema", "name", "description", "source", "build",
+               "modules", "userland", "test", "guest_dirs", "requires",
+               "legacy_build_path", "legacy_userland_path"}
+    extra = sorted(set(data) - allowed)
+    if extra:
+        errors.append(f"unknown top-level field(s): {', '.join(extra)}")
+    if data.get("schema") != RECIPE_SCHEMA or isinstance(
+            data.get("schema"), bool):
+        errors.append(f"schema must be {RECIPE_SCHEMA}")
+    name = data.get("name")
+    if _recipe_bad_name(name):
+        errors.append("name must be a simple recipe identifier")
+    elif expected_name is not None and name != expected_name:
+        errors.append(f"name '{name}' does not match recipe directory "
+                      f"'{expected_name}'")
+    if not isinstance(data.get("description"), str) or \
+            not data["description"]:
+        errors.append("description must be a non-empty string")
+    if "build" not in data:
+        errors.append("build is required")
+    else:
+        _recipe_validate_build(data.get("build"), rdir, errors)
+    _recipe_validate_source(data.get("source"), rdir, errors)
+    if "modules" not in data:
+        errors.append("modules is required")
+    else:
+        _recipe_validate_modules(data.get("modules"), errors)
+    _recipe_validate_userland(data.get("userland"), rdir, errors)
+    _recipe_validate_test(data.get("test"), errors)
+    guest_dirs = data.get("guest_dirs")
+    if guest_dirs is not None:
+        if not isinstance(guest_dirs, list):
+            errors.append("guest_dirs must be a list")
+        else:
+            for i, d in enumerate(guest_dirs):
+                w = f"guest_dirs[{i}]"
+                if not isinstance(d, str) or not d.startswith("/") or \
+                        d == "/":
+                    errors.append(f"{w} must be an absolute path below /")
+                    continue
+                norm = os.path.normpath(d)
+                if norm != d or ".." in d.split("/"):
+                    errors.append(f"{w} must be a normalized absolute "
+                                  f"path: '{d}'")
+    _recipe_validate_requires(data.get("requires"), "requires", errors)
+    for key in ("legacy_build_path", "legacy_userland_path"):
+        if key in data and not isinstance(data[key], bool):
+            errors.append(f"{key} must be a boolean")
+    return errors
+
+
+def recipe_manifest_hash(data, rdir):
+    hooks = []
+    for section in (data.get("build") or {}, data.get("userland") or {}):
+        if not isinstance(section, dict):
+            continue
+        for key in RECIPE_HOOK_KEYS:
+            if isinstance(section.get(key), str):
+                rel = section[key]
+                path = Path(rdir) / rel
+                try:
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                except OSError:
+                    digest = None
+                hooks.append({"path": rel, "sha256": digest})
+    hooks.sort(key=lambda item: item["path"])
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True)
+    h = hashlib.sha256()
+    h.update(canonical.encode())
+    h.update(b"\n")
+    h.update(json.dumps(hooks, sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=True).encode())
+    return h.hexdigest()
+
+
+def recipes_root():
+    return Path(RECIPES_DIR)
+
+
+def list_recipe_names(recipes_dir=None):
+    root = Path(recipes_dir) if recipes_dir is not None else recipes_root()
+    if not root.is_dir():
+        return []
+    names = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name):
+        if child.is_dir() and not child.is_symlink() and \
+                (child / "recipe.json").is_file():
+            names.append(child.name)
+    return names
+
+
+def load_recipe(name, recipes_dir=None):
+    root = Path(recipes_dir) if recipes_dir is not None else recipes_root()
+    available = list_recipe_names(root)
+    if _recipe_bad_name(name):
+        fail(f"invalid recipe name '{name}'; available recipes: "
+             f"{', '.join(available) or 'none'}")
+    rdir = root / name
+    if not rdir.is_dir() or rdir.is_symlink():
+        fail(f"unknown recipe '{name}'; available recipes: "
+             f"{', '.join(available) or 'none'} "
+             f"(expected {rdir / 'recipe.json'})")
+    manifest = rdir / "recipe.json"
+    if not manifest.is_file():
+        fail(f"recipe '{name}' is missing {manifest}")
+    try:
+        data = json.loads(manifest.read_text())
+    except (OSError, ValueError) as e:
+        fail(f"invalid JSON in {manifest}: {e}")
+    errors = recipe_errors(data, rdir, expected_name=name)
+    if errors:
+        fail(f"invalid recipe '{name}': " + "; ".join(errors))
+    recipe = dict(data)
+    recipe["_dir"] = rdir
+    recipe["_hash"] = recipe_manifest_hash(data, rdir)
+    return recipe
+
+
+def recipe_selected_name(args):
+    value = getattr(args, "recipe", None)
+    if value:
+        return str(value)
+    env = os.environ.get("KERNEL_HARNESS_RECIPE")
+    if env:
+        return env
+    value = _local_config().get("default_recipe")
+    if value:
+        return str(value)
+    return None
+
+
+def select_recipe(args):
+    name = recipe_selected_name(args)
+    if not name:
+        available = list_recipe_names()
+        fail("no recipe selected; pass --recipe NAME, set "
+             "KERNEL_HARNESS_RECIPE, or add \"default_recipe\" to "
+             f"{LOCAL_CONFIG_PATH} (available recipes: "
+             f"{', '.join(available) or 'none'})")
+    return load_recipe(name)
+
+
+def recipe_source(recipe):
+    src = recipe.get("source") or {}
+    return {"kind": src.get("kind", "git"),
+            "required_paths": list(src.get("required_paths") or []),
+            "dir": src.get("dir")}
+
+
+def source_matches_recipe(path, recipe):
     path = Path(path)
-    return ((path / "configure.ac").is_file() and
-            (path / "module").is_dir() and
-            (path / "lib").is_dir())
+    if not path.is_dir():
+        return False
+    for rel in recipe_source(recipe).get("required_paths"):
+        if not (path / rel).exists():
+            return False
+    return True
+
+
+def validate_source_tree(path, recipe):
+    path = Path(path)
+    if not path.is_dir():
+        fail(f"recipe '{recipe['name']}' source tree does not exist or "
+             f"is not a directory: {path}")
+    missing = [rel for rel in recipe_source(recipe).get("required_paths")
+               if not (path / rel).exists()]
+    if missing:
+        fail(f"source tree {path} does not match recipe "
+             f"'{recipe['name']}': missing required path(s) "
+             f"{', '.join(missing)}; pass --src PATH or set "
+             f"\"source_repo\" in {LOCAL_CONFIG_PATH}")
 
 
 def _local_config_source_repo():
@@ -10649,8 +11410,8 @@ def _local_config_source_repo():
     return path
 
 
-def find_repo(args):
-    if args.src:
+def find_repo(args, recipe=None):
+    if getattr(args, "src", None):
         return Path(args.src).resolve()
     candidates = []
     try:
@@ -10664,13 +11425,412 @@ def find_repo(args):
     configured = _local_config_source_repo()
     if configured is not None:
         candidates.append(configured)
-    for cand in candidates:
-        try:
-            if _looks_like_openzfs_repo(cand):
-                return cand.resolve()
-        except OSError:
-            continue
+    if recipe is not None:
+        for cand in candidates:
+            try:
+                if source_matches_recipe(cand, recipe):
+                    return cand.resolve()
+            except OSError:
+                continue
     return candidates[0] if candidates else Path.cwd()
+
+
+# Recipe placeholder rendering and source export.
+
+def expand_recipe_text(text, context):
+    def repl(m):
+        key = m.group(1)
+        if key not in context:
+            fail(f"recipe placeholder {{{key}}} is not available in this "
+                 f"context")
+        val = context[key]
+        if isinstance(val, (list, tuple)):
+            return " ".join(str(x) for x in val)
+        if val is None:
+            return ""
+        return str(val)
+    return RECIPE_PLACEHOLDER_RE.sub(repl, text)
+
+
+def expand_recipe_argv(argv, context):
+    out = []
+    for arg in argv:
+        if arg == "{debug_args}":
+            out.extend(str(x) for x in (context.get("debug_args") or []))
+        else:
+            out.append(expand_recipe_text(arg, context))
+    return out
+
+
+def expand_recipe_env(env, context):
+    if not env:
+        return {}
+    return {str(k): expand_recipe_text(v, context)
+            for k, v in env.items()}
+
+
+def recipe_steps(section):
+    steps = []
+    for step in section.get("steps") or []:
+        if isinstance(step, list):
+            steps.append({"argv": list(step), "env": {}, "cwd": None,
+                          "stage": "make"})
+        else:
+            steps.append({
+                "argv": list(step["argv"]),
+                "env": dict(step.get("env") or {}),
+                "cwd": step.get("cwd"),
+                "stage": step.get("stage", "make"),
+            })
+    return steps
+
+
+def resolve_recipe_step_cwd(cwd, src_dir, context):
+    src_dir = Path(src_dir)
+    if cwd is None:
+        return src_dir
+    expanded = expand_recipe_text(cwd, context)
+    path = Path(expanded)
+    if not path.is_absolute():
+        path = src_dir / path
+    try:
+        path.resolve().relative_to(src_dir.resolve())
+    except (OSError, ValueError):
+        fail(f"recipe step cwd escapes source tree: {expanded}")
+    if not path.is_dir():
+        fail(f"recipe step cwd does not exist: {path}")
+    return path
+
+
+def prepare_recipe_command(recipe, section, step, context, base_env,
+                           src_dir):
+    env = base_env.copy()
+    env.update(expand_recipe_env(section.get("env"), context))
+    env.update(expand_recipe_env(step.get("env"), context))
+    argv = expand_recipe_argv(step["argv"], context)
+    cwd = resolve_recipe_step_cwd(step.get("cwd"), src_dir, context)
+    return argv, env, cwd
+
+
+def recipe_kbuild_command(recipe, context, src_dir, out_dir, make_env):
+    build = recipe["build"]
+    subdir = build.get("src_subdir")
+    m_dir = Path(src_dir) / subdir if subdir else Path(src_dir)
+    if not m_dir.is_dir():
+        fail(f"recipe '{recipe['name']}' kbuild src_subdir '{subdir}' "
+             f"does not exist under {src_dir}")
+    margs = expand_recipe_argv(build.get("make_args") or [], context)
+    argv = ["make", "-C", str(context["linux_obj"]), f"M={m_dir}",
+            *margs, "modules"]
+    env = make_env.copy()
+    env.update(expand_recipe_env(build.get("env"), context))
+    return argv, env, Path(src_dir)
+
+
+def recipe_hook_script(recipe, section):
+    for key in RECIPE_HOOK_KEYS:
+        if key in section:
+            return Path(recipe["_dir"]) / section[key]
+    return None
+
+
+def recipe_hook_env(recipe, context, base_env, hook, log, destdir=None):
+    env = base_env.copy()
+    env.update({
+        "KERNEL_HARNESS_RECIPE_NAME": recipe["name"],
+        "KERNEL_HARNESS_RECIPE_DIR": str(recipe["_dir"]),
+        "KERNEL_HARNESS_RECIPE_HASH": recipe["_hash"],
+        "KERNEL_HARNESS_HOOK": hook,
+        "KERNEL_HARNESS_BUILD_DIR": str(context.get("build_dir") or ""),
+        "KERNEL_HARNESS_SRC": str(context.get("src") or ""),
+        "KERNEL_HARNESS_LINUX_SRC": str(context.get("linux_src") or ""),
+        "KERNEL_HARNESS_LINUX_OBJ": str(context.get("linux_obj") or ""),
+        "KERNEL_HARNESS_KERNEL_CC": str(context.get("kernel_cc") or ""),
+        "KERNEL_HARNESS_KERNEL_LD": str(context.get("kernel_ld") or ""),
+        "KERNEL_HARNESS_ARCH": str(context.get("arch") or ""),
+        "KERNEL_HARNESS_KERNEL_RELEASE": str(
+            context.get("kernel_release") or ""),
+        "KERNEL_HARNESS_JOBS": str(context.get("jobs") or ""),
+        "KERNEL_HARNESS_DEBUG": "1" if context.get("debug") else "0",
+        "KERNEL_HARNESS_LOG": str(log),
+    })
+    if destdir is not None:
+        env["KERNEL_HARNESS_DESTDIR"] = str(destdir)
+    return env
+
+
+def export_source_tree(repo, ref, src_dir, worktree_diff, recipe):
+    src_dir = Path(src_dir)
+    src = recipe_source(recipe)
+    if src["kind"] == "local":
+        print(f"exporting {repo} (recipe-local source) -> {src_dir}",
+              file=sys.stderr)
+        shutil.copytree(repo, src_dir, dirs_exist_ok=True, symlinks=True,
+                        ignore=shutil.ignore_patterns(".git"))
+        return None
+    print(f"exporting {repo} @ {ref} -> {src_dir}", file=sys.stderr)
+    p1 = subprocess.Popen(["git", "-C", str(repo), "archive",
+                           "--format=tar", ref], stdout=subprocess.PIPE)
+    p2 = subprocess.Popen(["tar", "-C", str(src_dir), "-xf", "-"],
+                          stdin=p1.stdout)
+    p1.stdout.close()
+    rc2 = p2.wait()
+    rc1 = p1.wait()
+    if rc1 != 0 or rc2 != 0:
+        die(f"failed to export source tree (git={rc1}, tar={rc2})")
+    patch_file = None
+    if worktree_diff:
+        diff = subprocess.check_output(
+            ["git", "-C", str(repo), "diff", "--binary", ref])
+        if diff:
+            patch_file = src_dir.parent / "working.patch"
+            patch_file.write_bytes(diff)
+            with open(patch_file, "rb") as f:
+                p = subprocess.run(["patch", "-p1", "-d", str(src_dir)],
+                                   stdin=f, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE)
+            if p.returncode != 0:
+                die("failed to apply working-tree diff: " +
+                    p.stderr.decode(errors="replace"))
+    return patch_file
+
+
+# Recipe module output resolution, validation and label staging.
+
+def recipe_module_patterns(mod):
+    return [mod["path"]] if "path" in mod else list(mod.get("paths") or [])
+
+
+def recipe_fixed_module_basenames(mod):
+    return [Path(p).name for p in recipe_module_patterns(mod)
+            if not _recipe_glob_has_chars(p)]
+
+
+def kernel_release_for_km(km):
+    artifacts = km.get("artifacts")
+    candidates = [km.get("kernel_release")]
+    if isinstance(artifacts, dict):
+        candidates.append(artifacts.get("kernel_release"))
+    for value in candidates:
+        if value:
+            return str(value)
+    root = km.get("root")
+    if root:
+        root = Path(root)
+        for base in (root / "lib" / "modules",
+                     root / "usr" / "lib" / "modules"):
+            if base.is_dir():
+                dirs = sorted(p.name for p in base.iterdir()
+                              if p.is_dir() and not p.is_symlink())
+                if len(dirs) == 1:
+                    return dirs[0]
+        for pattern in ("boot/vmlinuz-*", "vmlinuz-*"):
+            matches = sorted(root.glob(pattern))
+            if len(matches) == 1:
+                return matches[0].name.split("vmlinuz-", 1)[-1]
+    return None
+
+
+def validate_built_module(path, kernel_arch, expected_release, label):
+    path = Path(path)
+    machine = _elf_machine(path)
+    if machine is None:
+        fail(f"{label} {path} is not an ELF file")
+    mod_arch = ELF_ARCH_BY_MACHINE.get(machine)
+    if mod_arch is None:
+        fail(f"{label} {path} has unsupported ELF architecture {machine}")
+    if mod_arch != kernel_arch:
+        fail(f"{label} {path} has ELF architecture {machine}, expected "
+             f"{kernel_arch}")
+    if not expected_release:
+        return
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        fail(f"cannot read {label} {path}: {e}")
+    modinfo = _elf_modinfo_bytes(data)
+    if not modinfo:
+        return
+    vermagic = None
+    for item in modinfo.split(b"\0"):
+        if item.startswith(b"vermagic="):
+            vermagic = item[len(b"vermagic="):].decode(
+                "utf-8", "replace").strip()
+            break
+    if not vermagic:
+        return
+    tokens = vermagic.split()
+    release = tokens[0] if tokens else vermagic
+    if release != expected_release:
+        fail(f"{label} {path} was built for kernel release '{release}' "
+             f"(vermagic '{vermagic}'), expected '{expected_release}'")
+
+
+def _recipe_module_matches(pattern, base_dir):
+    base_dir = Path(base_dir)
+    if not base_dir.is_dir():
+        return []
+    if _recipe_glob_has_chars(pattern):
+        try:
+            matches = sorted(p for p in base_dir.glob(pattern)
+                             if p.is_file() and not p.is_symlink())
+        except (ValueError, OSError):
+            return []
+        return matches
+    p = base_dir / pattern
+    return [p] if p.is_file() and not p.is_symlink() else []
+
+
+def resolve_recipe_module_outputs(recipe, src_dir, out_dir, kernel_arch,
+                                  expected_release):
+    src_dir = Path(src_dir)
+    out_dir = Path(out_dir)
+    entries = []
+    seen = {}
+    for mod in recipe.get("modules") or []:
+        found_for_mod = []
+        for pat in recipe_module_patterns(mod):
+            matches = _recipe_module_matches(pat, src_dir)
+            if not matches:
+                matches = _recipe_module_matches(pat, out_dir)
+            if not matches:
+                fail(f"recipe '{recipe['name']}' module '{mod['name']}' "
+                     f"output {pat!r} was not built under {src_dir} or "
+                     f"{out_dir}")
+            for path in matches:
+                if path not in found_for_mod:
+                    found_for_mod.append(path)
+        for path in found_for_mod:
+            basename = path.name
+            if basename in seen:
+                fail(f"recipe '{recipe['name']}' produced duplicate "
+                     f"module output '{basename}' from modules "
+                     f"'{seen[basename]}' and '{mod['name']}'")
+            seen[basename] = mod["name"]
+            validate_built_module(path, kernel_arch, expected_release,
+                                  f"module '{mod['name']}'")
+            entries.append({
+                "name": mod["name"],
+                "basename": basename,
+                "path": path,
+                "load": bool(mod.get("load", True)),
+                "params": list(mod.get("params") or []),
+            })
+    return entries
+
+
+def stage_recipe_modules(out_dir, entries):
+    out_dir = Path(out_dir)
+    staging = Path(tempfile.mkdtemp(prefix=".modules-", dir=str(out_dir)))
+    manifest_modules = {}
+    try:
+        for entry in entries:
+            dest = staging / entry["basename"]
+            shutil.copy2(entry["path"], dest)
+            manifest_modules[entry["basename"]] = {
+                "name": entry["name"],
+                "sha256": _sha256_of(dest),
+                "size": dest.stat().st_size,
+                "load": bool(entry["load"]),
+                "params": list(entry["params"]),
+            }
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return staging, manifest_modules
+
+
+def _read_json_obj(path):
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def build_cache_valid(out_dir, recipe):
+    out_dir = Path(out_dir)
+    modules_dir = out_dir / "modules"
+    manifest = _read_json_obj(out_dir / "manifest.json")
+    if manifest is None or not modules_dir.is_dir():
+        return False
+    mmods = manifest.get("modules")
+    if not isinstance(mmods, dict) or not mmods:
+        return False
+    for base in mmods:
+        if not (modules_dir / base).is_file():
+            return False
+    mrecipe = manifest.get("recipe")
+    if mrecipe is not None:
+        if not isinstance(mrecipe, dict):
+            return False
+        if mrecipe.get("name") != recipe["name"]:
+            return False
+        if mrecipe.get("hash") != recipe["_hash"]:
+            return False
+        for mod in recipe.get("modules") or []:
+            for base in recipe_fixed_module_basenames(mod):
+                if base not in mmods or not (modules_dir / base).is_file():
+                    return False
+        return True
+    if not recipe.get("legacy_build_path"):
+        return False
+    for mod in recipe.get("modules") or []:
+        fixed = recipe_fixed_module_basenames(mod)
+        if fixed:
+            for base in fixed:
+                if base not in mmods or not (modules_dir / base).is_file():
+                    return False
+        else:
+            pats = [Path(p).name for p in recipe_module_patterns(mod)]
+            if not any(any(fnmatch.fnmatch(base, pat) for pat in pats)
+                       for base in mmods):
+                return False
+    return True
+
+
+def label_module_entries(label_dir, recipe):
+    label_dir = Path(label_dir)
+    modules_dir = label_dir / "modules"
+    manifest = _read_json_obj(label_dir / "manifest.json") or {}
+    mmods = manifest.get("modules")
+    if not isinstance(mmods, dict):
+        mmods = {}
+    entries = []
+    for mod in recipe.get("modules") or []:
+        name = mod["name"]
+        basenames = []
+        for base, meta in mmods.items():
+            if isinstance(meta, dict) and meta.get("name") == name:
+                if base not in basenames:
+                    basenames.append(base)
+        if not basenames:
+            for base in recipe_fixed_module_basenames(mod):
+                if base not in basenames:
+                    basenames.append(base)
+        if not basenames:
+            pats = [Path(p).name for p in recipe_module_patterns(mod)]
+            if modules_dir.is_dir():
+                files = sorted(p.name for p in modules_dir.iterdir()
+                               if p.is_file())
+                for pat in pats:
+                    for base in files:
+                        if fnmatch.fnmatch(base, pat) and \
+                                base not in basenames:
+                            basenames.append(base)
+        if not basenames:
+            pats = [Path(p).name for p in recipe_module_patterns(mod)]
+            basenames = pats[:1]
+        for base in basenames:
+            p = modules_dir / base
+            entries.append({
+                "name": name,
+                "file": base,
+                "load": bool(mod.get("load", True)),
+                "params": list(mod.get("params") or []),
+                "path": p if p.is_file() else None,
+            })
+    return entries
 
 
 # ---------------------------------------------------------------------------
@@ -12462,15 +13622,6 @@ def tail(path, n=50):
     return "\n".join(lines[-n:])
 
 
-def _find_built_module(src_dir, name):
-    preferred = src_dir / "module" / name
-    if preferred.is_file():
-        return preferred
-    matches = sorted(p for p in src_dir.rglob(name)
-                     if p.is_file() and p.name == name)
-    return matches[0] if matches else None
-
-
 def _sha256_of(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -12498,22 +13649,30 @@ def _build_artifact_hash(path, extra=None):
 
 def cmd_build(args):
     data_dir = args.data_dir
+    recipe = select_recipe(args)
     kref = resolve_kernel(data_dir, args.kernel)
     km = kref.manifest
-    out_dir = resolve_build_dir(data_dir, kref, args.label)
+    out_dir = resolve_build_dir(data_dir, kref, args.label, recipe=recipe)
     modules_dir = out_dir / "modules"
-    if (modules_dir / "spl.ko").exists() and \
-            (modules_dir / "zfs.ko").exists() and not args.force:
+    if not args.force and build_cache_valid(out_dir, recipe):
         print(f"cached build: {modules_dir}")
         return
 
-    repo = find_repo(args)
-    if not _looks_like_openzfs_repo(repo):
-        die(f"not an OpenZFS source tree: {repo}; pass --src PATH or set "
-            f"\"source_repo\" in {LOCAL_CONFIG_PATH}")
+    source = recipe_source(recipe)
+    if source["kind"] == "local":
+        if getattr(args, "src", None) or getattr(args, "worktree_diff",
+                                                 False):
+            fail(f"recipe '{recipe['name']}' uses a local source tree; "
+                 f"--src and --worktree-diff are not applicable")
+        repo = Path(recipe["_dir"]) / source["dir"]
+    else:
+        repo = find_repo(args, recipe)
+    validate_source_tree(repo, recipe)
+
     started = int(time.time())
     toolchain = resolve_toolchain(km)
     preflight_toolchain(toolchain)
+    preflight_recipe_requires(recipe, include_userland=False)
     inputs = resolve_build_inputs(km)
 
     src_dir = out_dir / "src"
@@ -12522,30 +13681,8 @@ def cmd_build(args):
     src_dir.mkdir(parents=True)
     log = out_dir / "build.log"
     log.write_bytes(b"")
-    print(f"exporting {repo} @ {args.ref} -> {src_dir}", file=sys.stderr)
-    p1 = subprocess.Popen(["git", "-C", str(repo), "archive",
-                           "--format=tar", args.ref], stdout=subprocess.PIPE)
-    p2 = subprocess.Popen(["tar", "-C", str(src_dir), "-xf", "-"],
-                          stdin=p1.stdout)
-    p1.stdout.close()
-    rc2 = p2.wait()
-    rc1 = p1.wait()
-    if rc1 != 0 or rc2 != 0:
-        die(f"failed to export source tree (git={rc1}, tar={rc2})")
-
-    if args.worktree_diff:
-        diff = subprocess.check_output(
-            ["git", "-C", str(repo), "diff", "--binary", args.ref])
-        if diff:
-            patch_file = out_dir / "working.patch"
-            patch_file.write_bytes(diff)
-            with open(patch_file, "rb") as f:
-                p = subprocess.run(["patch", "-p1", "-d", str(src_dir)],
-                                   stdin=f, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.PIPE)
-            if p.returncode != 0:
-                die(f"failed to apply working-tree diff: "
-                    f"{p.stderr.decode(errors='replace')}")
+    export_source_tree(repo, args.ref, src_dir, args.worktree_diff,
+                       recipe)
 
     host_tools_meta = prepare_host_tools(
         km, inputs, toolchain, log=log)
@@ -12561,50 +13698,69 @@ def cmd_build(args):
     jobs = args.jobs or max(1, os.cpu_count() or 1)
     linux_src = inputs["linux_src"]
     linux_obj = inputs["linux_obj"]
-    steps = [
-        ([ "./autogen.sh" ], configure_env),
-        (["./configure", "--with-config=kernel",
-          "--enable-linux-experimental",
-          f"--with-linux={linux_src}",
-          f"--with-linux-obj={linux_obj}"]
-         + ([] if args.no_debug else ["--enable-debug"]),
-         configure_env),
-        (["make", f"-j{jobs}"], make_env),
-    ]
-    for step, env in steps:
-        print(f"  {' '.join(step)}", file=sys.stderr)
-        if run_logged(step, src_dir, log, env=env) != 0:
+    kernel_arch = toolchain["kernel_arch"]
+    expected_release = kernel_release_for_km(km)
+    build_section = recipe["build"]
+    build_kind = build_section["kind"]
+    source_kind = source["kind"]
+    context = {
+        "linux_src": str(linux_src),
+        "linux_obj": str(linux_obj),
+        "src": str(src_dir),
+        "build_dir": str(out_dir),
+        "jobs": str(jobs),
+        "arch": kernel_arch,
+        "cross_compile": toolchain.get("cross_compile") or "",
+        "kernel_cc": toolchain["cc"],
+        "kernel_ld": toolchain["ld"],
+        "kernel_release": expected_release or "",
+        "debug_args": [] if args.no_debug else list(
+            build_section.get("debug_args") or []),
+        "debug": not args.no_debug,
+    }
+
+    if build_kind == "commands":
+        for step in recipe_steps(build_section):
+            base = (configure_env if step["stage"] == "configure"
+                    else make_env)
+            argv, step_env, cwd = prepare_recipe_command(
+                recipe, build_section, step, context, base, src_dir)
+            print(f"  {' '.join(argv)}", file=sys.stderr)
+            if run_logged(argv, cwd, log, env=step_env) != 0:
+                print(f"build failed; last log lines:\n{tail(log, 80)}",
+                      file=sys.stderr)
+                die(f"build failed for {args.kernel}/{args.label} "
+                    f"(see {log})")
+    elif build_kind == "kbuild":
+        argv, step_env, cwd = recipe_kbuild_command(
+            recipe, context, src_dir, out_dir, make_env)
+        print(f"  {' '.join(argv)}", file=sys.stderr)
+        if run_logged(argv, cwd, log, env=step_env) != 0:
             print(f"build failed; last log lines:\n{tail(log, 80)}",
                   file=sys.stderr)
             die(f"build failed for {args.kernel}/{args.label} "
                 f"(see {log})")
+    else:
+        script = recipe_hook_script(recipe, build_section)
+        hook_env = recipe_hook_env(recipe, context, make_env, "build", log)
+        hook_env.update(expand_recipe_env(build_section.get("env"),
+                                          context))
+        print(f"  {script}", file=sys.stderr)
+        if run_logged([str(script)], src_dir, log, env=hook_env) != 0:
+            print(f"build failed; last log lines:\n{tail(log, 80)}",
+                  file=sys.stderr)
+            die(f"build hook failed for {args.kernel}/{args.label} "
+                f"(see {log})")
 
-    kernel_arch = toolchain["kernel_arch"]
-    built_sources = {}
-    for mod in ("spl.ko", "zfs.ko"):
-        src = _find_built_module(src_dir, mod)
-        if src is None:
-            die(f"missing built module {mod} under {src_dir}")
-        machine = _elf_machine(src)
-        mod_arch = ELF_ARCH_BY_MACHINE.get(machine)
-        if mod_arch is not None and mod_arch != kernel_arch:
-            die(f"built module {src} has ELF architecture {machine}, "
-                f"expected {kernel_arch}")
-        built_sources[mod] = src
+    module_entries = resolve_recipe_module_outputs(
+        recipe, src_dir, out_dir, kernel_arch, expected_release)
 
-    staging = Path(tempfile.mkdtemp(prefix=".modules-", dir=str(out_dir)))
+    staging = None
     manifest_tmp = out_dir / f".manifest.json.tmp-{os.getpid()}"
     installed = False
     try:
-        for mod in ("spl.ko", "zfs.ko"):
-            shutil.copy2(built_sources[mod], staging / mod)
-        module_manifest = {}
-        for mod in ("spl.ko", "zfs.ko"):
-            p = staging / mod
-            module_manifest[mod] = {
-                "sha256": _sha256_of(p),
-                "size": p.stat().st_size,
-            }
+        staging, module_manifest = stage_recipe_modules(
+            out_dir, module_entries)
         built = int(time.time())
         tool_info = _tool_version_info(toolchain)
         cc_path = shutil.which(toolchain["cc"]) or toolchain["cc"]
@@ -12612,11 +13768,19 @@ def cmd_build(args):
             "kernel": args.kernel,
             "label": args.label,
             "repo": str(repo),
-            "ref": args.ref,
-            "worktree_diff": bool(args.worktree_diff),
+            "ref": None if source_kind == "local" else args.ref,
+            "worktree_diff": (False if source_kind == "local"
+                              else bool(args.worktree_diff)),
+            "source_kind": source_kind,
             "debug": not args.no_debug,
             "built": built,
             "modules": module_manifest,
+            "recipe": {
+                "name": recipe["name"],
+                "hash": recipe["_hash"],
+                "kind": build_kind,
+                "schema": RECIPE_SCHEMA,
+            },
             "kernel_id": kref.id,
             "canonical_id": kref.canonical_id,
             "identity": list(kref.identity),
@@ -12688,7 +13852,7 @@ def cmd_build(args):
         installed = True
         os.replace(str(manifest_tmp), str(out_dir / "manifest.json"))
     finally:
-        if not installed:
+        if not installed and staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
         manifest_tmp.unlink(missing_ok=True)
 
@@ -12819,7 +13983,6 @@ def rootfs_dirs_for_arch(arch):
     ]
     prof = rootfs_profile(arch)
     dirs.extend(prof["lib_dirs"])
-    dirs.extend(["etc/zfs", "var/run/zfs"])
     if arch == "arm64":
         dirs.append(prof["loader_dir"])
     return dirs
@@ -12947,7 +14110,7 @@ def _local_config():
     return data
 
 
-def resolve_test_payload(explicit=None):
+def resolve_test_payload(explicit=None, required=True):
     if explicit:
         path = Path(explicit).expanduser()
     elif os.environ.get("KERNEL_HARNESS_TEST_PAYLOAD"):
@@ -12955,6 +14118,8 @@ def resolve_test_payload(explicit=None):
     else:
         value = _local_config().get("test_payload")
         if not value:
+            if not required:
+                return None
             fail("no external test payload configured; pass "
                  "--test-payload PATH, set KERNEL_HARNESS_TEST_PAYLOAD, or "
                  f"add \"test_payload\" to {LOCAL_CONFIG_PATH}")
@@ -12973,9 +14138,9 @@ def _test_payload_stamp(payload):
     return f"v1\n{sha256_file(payload)}\n{payload}\n"
 
 
-def build_init(data_dir, arch="amd64", payload=None):
+def build_test_payload(data_dir, arch="amd64", payload=None):
     arch = canonical_arch(arch)
-    payload_path = resolve_test_payload(payload)
+    payload_path = resolve_test_payload(payload, required=True)
     cache = arch_cache_root(data_dir, arch)
     cache.mkdir(parents=True, exist_ok=True)
     init = cache / "init"
@@ -13018,36 +14183,6 @@ def cpio_header(name, ino, mode, size, rdevmajor=0, rdevminor=0):
     return pad4(hdr)
 
 
-def build_initramfs(path, init, spl, zfs, stamp_path):
-    stamp = "|".join([
-        "v2",
-        hashlib.sha256(init.read_bytes()).hexdigest(),
-        hashlib.sha256(spl.read_bytes()).hexdigest(),
-        hashlib.sha256(zfs.read_bytes()).hexdigest(),
-    ])
-    if path.exists() and stamp_path.exists() and \
-            stamp_path.read_text() == stamp:
-        return
-    print("building initramfs ...", file=sys.stderr)
-    out = bytearray()
-    ino = 1
-    for d in ("proc", "sys", "dev", "test"):
-        out += cpio_header(d, ino, 0o040755, 0)
-        ino += 1
-    for name, src, mode in (("init", init, 0o100755),
-                            ("test/spl.ko", spl, 0o100644),
-                            ("test/zfs.ko", zfs, 0o100644)):
-        data = src.read_bytes()
-        out += cpio_header(name, ino, mode, len(data))
-        out += pad4(data)
-        ino += 1
-    out += cpio_header("TRAILER!!!", 0, 0, 0)
-    out += b"\0" * ((4 - len(out) % 4) % 4)
-    with open(path, "wb") as f:
-        f.write(gzip.compress(bytes(out), compresslevel=3))
-    stamp_path.write_text(stamp)
-
-
 INITTAB_BASE = "::sysinit:/etc/init.d/rcS\n"
 INITTAB_SHELL = (
     "::sysinit:/etc/init.d/rcS\n"
@@ -13073,7 +14208,7 @@ mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /dev/pts /dev/shm /dev/virtio-ports /tmp /run /var/run /var/log
-mkdir -p /mnt/host /etc/dropbear /root/.ssh /etc/zfs /var/run/zfs
+mkdir -p /mnt/host /etc/dropbear /root/.ssh
 mount -t devpts devpts /dev/pts 2>/dev/null
 mount -t tmpfs tmpfs /tmp 2>/dev/null
 mount -t tmpfs tmpfs /run 2>/dev/null
@@ -13095,6 +14230,12 @@ load_modules() {
 		for m in virtio_pci virtio_net virtio_console 9pnet_virtio 9p; do
 			modprobe "$m" 2>/dev/null || true
 		done
+	fi
+}
+
+load_recipe_modules() {
+	if [ -x /test/load-modules.sh ]; then
+		/test/load-modules.sh
 	fi
 }
 
@@ -13185,6 +14326,7 @@ case "$HB_MODE" in
 		load_modules
 		setup_net
 		mount_9p
+		load_recipe_modules
 		if [ -f /test/cmd.sh ]; then
 			/bin/sh /test/cmd.sh
 		fi
@@ -13197,13 +14339,31 @@ case "$HB_MODE" in
 		load_modules
 		setup_net
 		mount_9p
+		load_recipe_modules
 		start_qga
 		start_ssh
 		echo "HB_READY mode=shell"
 		;;
 esac
 '''
-TEST_RUN_SH = "#!/bin/sh\nexec /test/hb-affinity\n"
+TEST_RUN_SH = "#!/bin/sh\nexec /test/payload\n"
+LOAD_MODULES_SH = r'''#!/bin/sh
+CONF=/test/modules.conf
+LOG=/tmp/modules.load.log
+[ -f "$CONF" ] || exit 0
+: > "$LOG"
+while IFS='|' read -r flag name file params; do
+	case "$flag" in
+	load)
+		if insmod "/test/$file" $params 2>>"$LOG"; then
+			echo "loaded $name ($file)" >> "$LOG"
+		else
+			echo "failed $name ($file)" >> "$LOG"
+		fi
+		;;
+	esac
+done < "$CONF"
+'''
 
 
 def get_package(suite, name, data_dir, arch="amd64"):
@@ -13507,11 +14667,11 @@ def symlink_rel(root, rel, target):
     path.symlink_to(target)
 
 
-def build_base_rootfs(data_dir, arch="amd64", payload=None):
+def build_base_rootfs(data_dir, arch="amd64"):
     arch = canonical_arch(arch)
     cache = arch_cache_root(data_dir, arch)
     if arch != "amd64":
-        cached_helpers = (cache / "init").exists() and \
+        cached_helpers = (cache / "busybox" / "busybox").exists() and \
             (cache / "dropbear" / "dropbear").exists()
         if not cached_helpers:
             preflight_arch_cc(arch, f"{arch} guest rootfs")
@@ -13520,18 +14680,18 @@ def build_base_rootfs(data_dir, arch="amd64", payload=None):
     busybox = build_busybox(data_dir, arch)
     dropbear = build_dropbear(data_dir, arch)
     qga_root = None if arch == "arm64" else prepare_qga(data_dir, arch)
-    affinity = build_init(data_dir, arch, payload=payload)
     qga_digest = tree_digest(qga_root) if qga_root else "no-qga"
     text_hash = hashlib.sha256("".join((
         INITTAB_BASE, inittab_shell_for_arch(arch), PASSWD, GROUP,
         SHADOW, SHELLS, PROFILE, rc_s_for_arch(arch), TEST_RUN_SH,
+        LOAD_MODULES_SH,
     )).encode()).hexdigest()
     common = [
         sha256_file(busybox), sha256_file(dropbear),
-        sha256_file(affinity), qga_digest, text_hash,
+        qga_digest, text_hash,
     ]
     new_stamp = hashlib.sha256(
-        "\n".join(["rootfs-v3", f"arch:{arch}"] + common).encode()
+        "\n".join(["rootfs-v4", f"arch:{arch}"] + common).encode()
     ).hexdigest()
     legacy_stamp = None
     if arch == "amd64":
@@ -13568,8 +14728,7 @@ def build_base_rootfs(data_dir, arch="amd64", payload=None):
     (root / "usr/sbin/dropbear").chmod(0o755)
     if qga_root:
         shutil.copytree(qga_root, root, dirs_exist_ok=True)
-    shutil.copy2(affinity, root / "test/hb-affinity")
-    (root / "test/hb-affinity").chmod(0o755)
+    write_rel(root, "test/load-modules.sh", LOAD_MODULES_SH, 0o755)
 
     write_rel(root, "etc/inittab", INITTAB_BASE)
     write_rel(root, "etc/init.d/rcS", rc_s_for_arch(arch), 0o755)
@@ -13640,23 +14799,28 @@ def overlay_tree(entries, src_root, prefix=""):
 
 
 def build_guest_initramfs(data_dir, path, stamp_path, mode, overlays,
-                          module_root=None, arch="amd64", payload=None):
+                          module_root=None, arch="amd64"):
     arch = canonical_arch(arch)
-    base = build_base_rootfs(data_dir, arch, payload=payload)
+    base = build_base_rootfs(data_dir, arch)
     base_stamp = (arch_cache_root(data_dir, arch) /
                   "rootfs.stamp").read_text()
     entries = collect_rootfs_entries(base)
-    for rel, (kind, payload, *rest) in sorted(overlays.items()):
+    for rel, spec in sorted(overlays.items()):
+        kind = spec[0]
+        rest = spec[1:]
         if kind == "file":
-            file_mode = rest[0] if rest else 0o644
+            file_mode = rest[1] if len(rest) > 1 else 0o644
             add_entry(entries, rel, "file",
-                      mode=stat.S_IFREG | file_mode, data=payload)
+                      mode=stat.S_IFREG | file_mode, data=rest[0])
         elif kind == "path":
-            file_mode = rest[0] if rest else 0o644
+            file_mode = rest[1] if len(rest) > 1 else 0o644
             add_entry(entries, rel, "file",
-                      mode=stat.S_IFREG | file_mode, src=Path(payload))
+                      mode=stat.S_IFREG | file_mode, src=Path(rest[0]))
         elif kind == "symlink":
-            add_entry(entries, rel, "symlink", target=payload)
+            add_entry(entries, rel, "symlink", target=rest[0])
+        elif kind == "dir":
+            add_entry(entries, rel, "dir",
+                      mode=stat.S_IFDIR | 0o755)
         else:
             die(f"unknown overlay kind for {rel}: {kind}")
     if module_root is not None:
@@ -14531,61 +15695,146 @@ def find_system_lib(soname):
     return False
 
 
-def check_userland_host_deps():
+def _recipe_requires_entries(block, kind):
+    entries = (block or {}).get(kind)
+    if entries is None:
+        return []
+    field = {"commands": "name", "paths": "path", "libs": "name"}[kind]
+    out = []
+    for entry in entries:
+        if isinstance(entry, str):
+            out.append((entry, None))
+        elif isinstance(entry, dict):
+            out.append((entry.get(field), entry.get("package")))
+    return out
+
+
+def preflight_recipe_requires(recipe, include_userland=False):
     missing = []
+    blocks = [recipe.get("requires") or {}]
+    if include_userland and isinstance(recipe.get("userland"), dict):
+        blocks.append(recipe["userland"].get("requires") or {})
+    for block in blocks:
+        for name, pkg in _recipe_requires_entries(block, "commands"):
+            if shutil.which(name) is None:
+                missing.append((f"command '{name}'", pkg))
+        for path, pkg in _recipe_requires_entries(block, "paths"):
+            if not Path(path).exists():
+                missing.append((f"path '{path}'", pkg))
+        for name, pkg in _recipe_requires_entries(block, "libs"):
+            if not find_system_lib(name):
+                missing.append((f"library '{name}'", pkg))
+    if not missing:
+        return
+    labels = set()
+    for desc, pkg in missing:
+        labels.add(pkg if pkg else desc)
+    fail(f"missing host prerequisites for recipe '{recipe['name']}': "
+         + ", ".join(sorted(labels)) +
+         " (install manually; the harness does not run package managers)")
 
-    def need_cmd(cmd, pkg):
-        if not shutil.which(cmd):
-            missing.append(pkg)
 
-    need_cmd("gcc", "gcc")
-    need_cmd("make", "make")
-    need_cmd("autoconf", "autoconf")
-    need_cmd("automake", "automake")
-    need_cmd("libtoolize", "libtool")
-    checks = (
-        ("uuid-dev", [Path("/usr/include/uuid/uuid.h")], ["libuuid.so"]),
-        ("zlib1g-dev", [Path("/usr/include/zlib.h")], ["libz.so"]),
-        ("libblkid-dev", [Path("/usr/include/blkid/blkid.h")],
-         ["libblkid.so"]),
-        ("libudev-dev", [Path("/usr/include/libudev.h")],
-         ["libudev.so"]),
-        ("libssl-dev", [Path("/usr/include/openssl/ssl.h")],
-         ["libssl.so"]),
-        ("libtirpc-dev", [Path("/usr/include/tirpc/rpc/rpc.h")],
-         ["libtirpc.so"]),
-        ("libaio-dev", [Path("/usr/include/libaio.h")], ["libaio.so"]),
-        ("libelf-dev", [Path("/usr/include/libelf.h")], ["libelf.so"]),
-    )
-    for pkg, headers, libs in checks:
-        ok = all(h.exists() for h in headers) and \
-            all(find_system_lib(lib) for lib in libs)
-        if not ok:
-            missing.append(pkg)
+def _is_elf_file(path):
+    try:
+        return Path(path).read_bytes()[:4] == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def collect_userland_binaries(userland, root):
+    root = Path(root)
+    bins = {}
+    for spec in userland.get("binaries") or []:
+        if _recipe_glob_has_chars(spec):
+            matches = [p for p in sorted(root.glob(spec))
+                       if p.is_file() and not p.is_symlink() and
+                       _is_elf_file(p)]
+            if not matches:
+                fail(f"built userland is missing binary matching {spec} "
+                     f"under {root}")
+            for p in matches:
+                key = p.name
+                if key in bins and bins[key] != p:
+                    fail(f"userland binary globs produced duplicate name "
+                         f"'{key}'")
+                bins[key] = p
+        else:
+            matches = [p for p in sorted(root.rglob(spec))
+                       if p.is_file() and not p.is_symlink() and
+                       _is_elf_file(p)]
+            if not matches:
+                fail(f"built userland is missing binary {spec} under "
+                     f"{root}")
+            if spec in bins:
+                fail(f"duplicate userland binary name '{spec}'")
+            bins[spec] = matches[0]
+    return bins
+
+
+def collect_userland_library_dirs(userland, root):
+    root = Path(root)
+    globs = userland.get("libraries") or []
+    if not globs:
+        return []
+    found = {pat: False for pat in globs}
+    lib_dirs = set()
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        for pat in globs:
+            if fnmatch.fnmatch(p.name, pat):
+                found[pat] = True
+                lib_dirs.add(p.parent.relative_to(root).as_posix())
+    missing = [pat for pat, ok in found.items() if not ok]
     if missing:
-        uniq = sorted(set(missing))
-        die("missing host packages for OpenZFS userland build: " +
-            ", ".join(uniq) + " (install manually; the harness does not run "
-            "apt)")
+        fail(f"built userland is missing library output(s) matching "
+             f"{', '.join(missing)} under {root}")
+    return sorted(lib_dirs)
+
+
+def userland_cache_valid(out_dir, recipe):
+    out_dir = Path(out_dir)
+    root = out_dir / "root"
+    manifest = _read_json_obj(out_dir / "manifest.json")
+    if manifest is None or not root.is_dir():
+        return False
+    mrecipe = manifest.get("recipe")
+    if mrecipe is not None:
+        return (isinstance(mrecipe, dict) and
+                mrecipe.get("name") == recipe["name"] and
+                mrecipe.get("hash") == recipe["_hash"])
+    return bool(recipe.get("legacy_userland_path"))
 
 
 def cmd_userland(args):
     data_dir = args.data_dir
-    out_dir = data_dir / "userland" / args.label
+    recipe = select_recipe(args)
+    userland = recipe.get("userland")
+    if not isinstance(userland, dict):
+        fail(f"recipe '{recipe['name']}' does not define a userland "
+             f"section")
+    out_dir = resolve_userland_dir(data_dir, recipe, args.label)
     root = out_dir / "root"
     manifest_path = out_dir / "manifest.json"
-    if manifest_path.exists() and root.exists() and not args.force:
+    if not args.force and userland_cache_valid(out_dir, recipe):
         print(f"cached userland: {root}")
         return
     if host_arch() != "amd64":
         fail(f"userland export is currently implemented for amd64 hosts "
              f"only (host arch {host_arch()}); arm64 userland cross-export "
              f"is deferred")
-    check_userland_host_deps()
-    repo = find_repo(args)
-    if not _looks_like_openzfs_repo(repo):
-        die(f"not an OpenZFS source tree: {repo}; pass --src PATH or set "
-            f"\"source_repo\" in {LOCAL_CONFIG_PATH}")
+    preflight_recipe_requires(recipe, include_userland=True)
+    source = recipe_source(recipe)
+    if source["kind"] == "local":
+        if getattr(args, "src", None) or getattr(args, "worktree_diff",
+                                                 False):
+            fail(f"recipe '{recipe['name']}' uses a local source tree; "
+                 f"--src and --worktree-diff are not applicable")
+        repo = Path(recipe["_dir"]) / source["dir"]
+    else:
+        repo = find_repo(args, recipe)
+    validate_source_tree(repo, recipe)
+
     out_dir.mkdir(parents=True, exist_ok=True)
     src_dir = out_dir / "src"
     if src_dir.exists():
@@ -14593,72 +15842,49 @@ def cmd_userland(args):
     src_dir.mkdir(parents=True)
     log = out_dir / "build.log"
     log.write_bytes(b"")
-    print(f"exporting {repo} @ {args.ref} -> {src_dir}", file=sys.stderr)
-    p1 = subprocess.Popen(["git", "-C", str(repo), "archive",
-                           "--format=tar", args.ref],
-                          stdout=subprocess.PIPE)
-    p2 = subprocess.Popen(["tar", "-C", str(src_dir), "-xf", "-"],
-                          stdin=p1.stdout)
-    p1.stdout.close()
-    rc2 = p2.wait()
-    rc1 = p1.wait()
-    if rc1 != 0 or rc2 != 0:
-        die(f"failed to export source tree (git={rc1}, tar={rc2})")
-    patch_file = out_dir / "working.patch"
-    if args.worktree_diff:
-        diff = subprocess.check_output(
-            ["git", "-C", str(repo), "diff", "--binary", args.ref])
-        if diff:
-            patch_file.write_bytes(diff)
-            with open(patch_file, "rb") as f:
-                p = subprocess.run(["patch", "-p1", "-d", str(src_dir)],
-                                   stdin=f, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.PIPE)
-            if p.returncode != 0:
-                die("failed to apply working-tree diff: " +
-                    p.stderr.decode(errors="replace"))
+    patch_file = export_source_tree(repo, args.ref, src_dir,
+                                    args.worktree_diff, recipe)
 
     if root.exists():
         shutil.rmtree(root)
+    root.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env.setdefault("CC", "gcc")
     jobs = args.jobs or max(1, os.cpu_count() or 1)
-    steps = [
-        ["./autogen.sh"],
-        ["./configure", "--with-config=user"] +
-        ([] if args.no_debug else ["--enable-debug"]),
-        ["make", f"-j{jobs}"],
-        ["make", "install", f"DESTDIR={root}"],
-    ]
-    for step in steps:
-        print(f"  {' '.join(step)}", file=sys.stderr)
-        if run_logged(step, src_dir, log, env=env) != 0:
+    context = {
+        "src": str(src_dir),
+        "build_dir": str(out_dir),
+        "jobs": str(jobs),
+        "destdir": str(root),
+        "arch": host_arch(),
+        "kernel_cc": os.environ.get("KERNEL_CC") or "gcc",
+        "debug_args": [] if args.no_debug else list(
+            userland.get("debug_args") or []),
+        "debug": not args.no_debug,
+    }
+    kind = userland.get("kind")
+    if kind == "commands":
+        for step in recipe_steps(userland):
+            argv, step_env, cwd = prepare_recipe_command(
+                recipe, userland, step, context, env, src_dir)
+            print(f"  {' '.join(argv)}", file=sys.stderr)
+            if run_logged(argv, cwd, log, env=step_env) != 0:
+                print(f"build failed; last log lines:\n{tail(log, 80)}",
+                      file=sys.stderr)
+                die(f"userland build failed for {args.label} (see {log})")
+    else:
+        script = recipe_hook_script(recipe, userland)
+        hook_env = recipe_hook_env(recipe, context, env, "userland", log,
+                                   destdir=root)
+        hook_env.update(expand_recipe_env(userland.get("env"), context))
+        print(f"  {script}", file=sys.stderr)
+        if run_logged([str(script)], src_dir, log, env=hook_env) != 0:
             print(f"build failed; last log lines:\n{tail(log, 80)}",
                   file=sys.stderr)
-            die(f"userland build failed for {args.label} (see {log})")
+            die(f"userland build hook failed for {args.label} (see {log})")
 
-    bins = {}
-    for name in ("zpool", "zfs", "zdb", "zinject"):
-        found = []
-        for p in root.rglob(name):
-            if not p.is_file() or p.is_symlink():
-                continue
-            try:
-                if p.read_bytes()[:4] != b"\x7fELF":
-                    continue
-            except OSError:
-                continue
-            found.append(p)
-        if not found:
-            die(f"built userland is missing binary {name} under {root}")
-        bins[name] = found[0]
-
-    lib_dirs = set()
-    for p in root.rglob("lib*.so*"):
-        if p.name.startswith(("libzfs.so", "libzpool.so", "libnvpair.so",
-                              "libuutil.so", "libzfs_core.so")):
-            lib_dirs.add(p.parent.relative_to(root).as_posix())
-    lib_dirs = sorted(lib_dirs)
+    bins = collect_userland_binaries(userland, root)
+    lib_dirs = collect_userland_library_dirs(userland, root)
     env_ld = env.copy()
     env_ld["LD_LIBRARY_PATH"] = ":".join(
         [str(root / d) for d in lib_dirs] +
@@ -14721,10 +15947,18 @@ def cmd_userland(args):
         "label": args.label,
         "arch": host_arch(),
         "repo": str(repo),
-        "ref": args.ref,
-        "worktree_diff": bool(args.worktree_diff),
+        "ref": None if source["kind"] == "local" else args.ref,
+        "worktree_diff": (False if source["kind"] == "local"
+                          else bool(args.worktree_diff)),
+        "source_kind": source["kind"],
         "debug": not args.no_debug,
         "built": int(time.time()),
+        "recipe": {
+            "name": recipe["name"],
+            "hash": recipe["_hash"],
+            "kind": kind,
+            "schema": RECIPE_SCHEMA,
+        },
         "binaries": {k: v.relative_to(root).as_posix()
                      for k, v in bins.items()},
         "library_dirs": lib_dirs,
@@ -14733,7 +15967,9 @@ def cmd_userland(args):
     manifest_path.write_text(json.dumps(manifest, indent=2))
     if not args.keep_build:
         shutil.rmtree(src_dir, ignore_errors=True)
-        patch_file.unlink(missing_ok=True)
+        if patch_file is not None:
+            patch_file.unlink(missing_ok=True)
+        (out_dir / "working.patch").unlink(missing_ok=True)
     print(f"built userland {args.label} -> {root}")
 
 
@@ -15172,9 +16408,16 @@ def detect_userland_export_arch(root):
                       ("amd64", "lib/x86_64-linux-gnu")):
         if (root / rel).exists():
             return arch
-    for cand in (root / "bin" / "zpool", root / "bin" / "zfs"):
-        if not cand.is_file():
-            continue
+    bin_dir = root / "bin"
+    candidates = []
+    if bin_dir.is_dir():
+        candidates.extend(sorted(p for p in bin_dir.iterdir()
+                                 if p.is_file()))
+    usr_local = root / "usr" / "local"
+    if usr_local.is_dir():
+        candidates.extend(sorted(p for p in usr_local.rglob("*")
+                                 if p.is_file()))
+    for cand in candidates:
         try:
             head = cand.read_bytes()[:4096]
         except OSError:
@@ -15185,18 +16428,13 @@ def detect_userland_export_arch(root):
             return "amd64"
         machine = _elf_machine(cand)
         if machine:
-            return ELF_ARCH_BY_MACHINE.get(machine)
-    usr_local = root / "usr" / "local"
-    if usr_local.is_dir():
-        for p in sorted(usr_local.rglob("*")):
-            if p.is_file():
-                machine = _elf_machine(p)
-                if machine:
-                    return ELF_ARCH_BY_MACHINE.get(machine)
+            arch = ELF_ARCH_BY_MACHINE.get(machine)
+            if arch:
+                return arch
     return None
 
 
-def resolve_share(args, data_dir, arch="amd64"):
+def resolve_share(args, data_dir, arch="amd64", recipe=None):
     arch = canonical_arch(arch)
     share = getattr(args, "share", None)
     if share:
@@ -15204,7 +16442,7 @@ def resolve_share(args, data_dir, arch="amd64"):
         p.mkdir(parents=True, exist_ok=True)
         return p
     ulabel = getattr(args, "userland", None) or args.label
-    cand = Path(data_dir) / "userland" / ulabel / "root"
+    cand = resolve_userland_dir(data_dir, recipe, ulabel) / "root"
     if cand.is_dir():
         export_arch = detect_userland_export_arch(cand)
         if export_arch is not None and export_arch != arch:
@@ -15224,8 +16462,84 @@ def resolve_share(args, data_dir, arch="amd64"):
     return fallback
 
 
+def modules_conf_content(entries):
+    lines = ["# flag|name|file|params"]
+    for entry in entries:
+        if entry.get("path") is None:
+            continue
+        flag = "load" if entry.get("load", True) else "skip"
+        params = " ".join(entry.get("params") or [])
+        lines.append(f"{flag}|{entry['name']}|{entry['file']}|{params}")
+    return "\n".join(lines) + "\n"
+
+
+def recipe_test_mode_spec(recipe, mode):
+    test_spec = recipe.get("test")
+    if not isinstance(test_spec, dict):
+        fail(f"recipe '{recipe['name']}' does not define a test protocol; "
+             f"use 'run --cmd' or add a \"test\" section to its "
+             f"recipe.json")
+    modes = test_spec.get("modes") or {}
+    if mode not in modes:
+        fail(f"unknown test mode '{mode}' for recipe '{recipe['name']}'; "
+             f"available modes: {', '.join(modes)}")
+    return test_spec, modes[mode]
+
+
+def recipe_test_cmdline_items(recipe, mode, bind, expect, isolated, cpus,
+                              loglevel):
+    test_spec, mode_spec = recipe_test_mode_spec(recipe, mode)
+    context = {
+        "bind": str(bind),
+        "expect": expect,
+        "check": (test_spec.get("check_by_bind") or {}).get(
+            str(bind), test_spec.get("default_check") or ""),
+        "isolated": isolated,
+        "mode": str(mode),
+        "cpus": str(cpus),
+        "loglevel": str(loglevel),
+    }
+    items = [expand_recipe_text(item, context)
+             for item in test_spec["cmdline"]]
+    arg = mode_spec.get("arg")
+    if isinstance(arg, str) and arg:
+        items.append(expand_recipe_text(arg, context))
+    return items
+
+
+def parse_recipe_test_output(recipe, text):
+    spec = recipe["test"]
+    parse_cfg = spec["parse"]
+    lines = text.splitlines()
+    kernel_line = next(
+        (line for line in lines
+         if line.startswith(parse_cfg["kernel_prefix"])), "")
+    result_line = next(
+        (line for line in lines
+         if line.startswith(parse_cfg["result_prefix"])), "")
+    threads = [line for line in lines
+               if line.startswith(parse_cfg["thread_prefix"])]
+    masks = {}
+    mask_re = re.compile(parse_cfg["mask_regex"])
+    for line in threads:
+        m = mask_re.search(line)
+        if m:
+            key = m.group(1)
+            masks[key] = masks.get(key, 0) + 1
+    actual = "PASS" if result_line.startswith(
+        parse_cfg["pass_prefix"]) else "FAIL"
+    return {
+        "kernel_line": kernel_line,
+        "result_line": result_line,
+        "threads": threads,
+        "masks": masks,
+        "actual": actual,
+    }
+
+
 def make_guest_overlays(data_dir, mode, label_dir, pub=None,
-                        cmd_script=None, arch="amd64"):
+                        cmd_script=None, arch="amd64", recipe=None,
+                        payload=None):
     arch = canonical_arch(arch)
     overlays = {}
     if mode == "shell":
@@ -15240,23 +16554,39 @@ def make_guest_overlays(data_dir, mode, label_dir, pub=None,
     if mode == "cmd" and cmd_script is not None:
         overlays["test/cmd.sh"] = (
             "file", cmd_script.encode(), 0o755)
-    for name in ("spl.ko", "zfs.ko"):
-        p = label_dir / "modules" / name
-        if p.exists():
-            overlays[f"test/{name}"] = ("path", p, 0o644)
+    if payload is not None:
+        overlays["test/payload"] = ("path", Path(payload), 0o755)
+    if recipe is not None:
+        entries = label_module_entries(label_dir, recipe)
+        for entry in entries:
+            if entry.get("path") is None:
+                continue
+            overlays[f"test/{entry['file']}"] = (
+                "path", entry["path"], 0o644)
+        conf = modules_conf_content(entries)
+        if any(line.strip() and not line.startswith("#")
+               for line in conf.splitlines()):
+            overlays["test/modules.conf"] = ("file", conf.encode(), 0o644)
+        for guest_dir in recipe.get("guest_dirs") or []:
+            rel = guest_dir.strip("/")
+            if rel:
+                overlays[rel] = ("dir",)
     return overlays
 
 
 def cmd_shell(args):
     data_dir = args.data_dir
+    recipe = select_recipe(args)
     kref = resolve_kernel(data_dir, args.kernel)
     km = kref.manifest
     arch = _kernel_arch(km)
     preflight_qemu(arch)
-    label_dir = resolve_build_dir(data_dir, kref, args.label)
-    if not (label_dir / "modules" / "spl.ko").exists():
+    label_dir = resolve_build_dir(data_dir, kref, args.label,
+                                  recipe=recipe)
+    entries = label_module_entries(label_dir, recipe)
+    if not entries or any(e.get("path") is None for e in entries):
         print(f"warning: no built modules for {args.kernel}/{args.label}; "
-              f"booting shell without spl.ko/zfs.ko", file=sys.stderr)
+              f"booting shell without recipe modules", file=sys.stderr)
     label_dir.mkdir(parents=True, exist_ok=True)
     boot_image, image_meta = kernel_boot_image(data_dir, km, arch)
     timeout = effective_qemu_timeout(arch, "shell", args.timeout)
@@ -15265,15 +16595,19 @@ def cmd_shell(args):
         data_dir, km, extra_modules=getattr(args, "guest_module", None))
     boot_info = boot_modules_manifest_info(module_root)
     share_ok = boot_modules_share_available(boot_info)
+    payload_src = resolve_test_payload(
+        getattr(args, "test_payload", None), required=False)
+    payload_bin = (build_test_payload(data_dir, arch, payload_src)
+                   if payload_src else None)
     overlays = make_guest_overlays(data_dir, "shell", label_dir, pub=pub,
-                                   arch=arch)
+                                   arch=arch, recipe=recipe,
+                                   payload=payload_bin)
     initramfs = label_dir / "initramfs-shell.cpio.gz"
     stamp = label_dir / "initramfs-shell.stamp"
     build_guest_initramfs(data_dir, initramfs, stamp, "shell", overlays,
-                          module_root=module_root, arch=arch,
-                          payload=getattr(args, "test_payload", None))
+                          module_root=module_root, arch=arch)
 
-    share = resolve_share(args, data_dir, arch=arch)
+    share = resolve_share(args, data_dir, arch=arch, recipe=recipe)
     if not share_ok:
         print(f"warning: guest modules for {km['id']} lack 9p modules "
               f"({', '.join((boot_info or {}).get('9p_missing') or [])}); "
@@ -15429,14 +16763,17 @@ def cmd_shell(args):
 
 def cmd_run(args):
     data_dir = args.data_dir
+    recipe = select_recipe(args)
     kref = resolve_kernel(data_dir, args.kernel)
     km = kref.manifest
     arch = _kernel_arch(km)
     preflight_qemu(arch)
-    label_dir = resolve_build_dir(data_dir, kref, args.label)
-    if not (label_dir / "modules" / "spl.ko").exists():
+    label_dir = resolve_build_dir(data_dir, kref, args.label,
+                                  recipe=recipe)
+    entries = label_module_entries(label_dir, recipe)
+    if not entries or any(e.get("path") is None for e in entries):
         print(f"warning: no built modules for {args.kernel}/{args.label}; "
-              f"booting cmd without spl.ko/zfs.ko", file=sys.stderr)
+              f"booting cmd without recipe modules", file=sys.stderr)
     label_dir.mkdir(parents=True, exist_ok=True)
     boot_image, image_meta = kernel_boot_image(data_dir, km, arch)
     timeout = effective_qemu_timeout(arch, "run", args.timeout)
@@ -15454,14 +16791,18 @@ def cmd_run(args):
         "echo \"HB_CMD_RC $HB_RC\"\n"
         "exit $HB_RC\n"
     )
+    payload_src = resolve_test_payload(
+        getattr(args, "test_payload", None), required=False)
+    payload_bin = (build_test_payload(data_dir, arch, payload_src)
+                   if payload_src else None)
     overlays = make_guest_overlays(data_dir, "cmd", label_dir, pub=pub,
-                                   cmd_script=script, arch=arch)
+                                   cmd_script=script, arch=arch,
+                                   recipe=recipe, payload=payload_bin)
     initramfs = label_dir / "initramfs-cmd.cpio.gz"
     stamp = label_dir / "initramfs-cmd.stamp"
     build_guest_initramfs(data_dir, initramfs, stamp, "cmd", overlays,
-                          module_root=module_root, arch=arch,
-                          payload=getattr(args, "test_payload", None))
-    share = resolve_share(args, data_dir, arch=arch)
+                          module_root=module_root, arch=arch)
+    share = resolve_share(args, data_dir, arch=arch, recipe=recipe)
     if not share_ok:
         print(f"warning: guest modules for {km['id']} lack 9p modules "
               f"({', '.join((boot_info or {}).get('9p_missing') or [])}); "
@@ -15716,43 +17057,62 @@ def cmd_qga(args):
 
 def cmd_test(args):
     data_dir = args.data_dir
+    recipe = select_recipe(args)
+    test_spec = recipe.get("test")
+    if not isinstance(test_spec, dict):
+        fail(f"recipe '{recipe['name']}' does not define a test protocol; "
+             f"use 'run --cmd' or add a \"test\" section to its "
+             f"recipe.json")
+    if test_spec.get("kind") != "payload":
+        fail(f"recipe '{recipe['name']}' uses unsupported test.kind "
+             f"{test_spec.get('kind')!r}; only 'payload' is supported")
+    bind_choices = test_spec.get("bind_choices", [0])
+    bind = getattr(args, "bind", None)
+    if bind is None:
+        bind = test_spec.get("default_bind", bind_choices[0])
+    if bind not in bind_choices:
+        fail(f"recipe '{recipe['name']}' requires --bind "
+             f"{'|'.join(str(x) for x in bind_choices)}, got {bind}")
+    mode = getattr(args, "mode", None) or test_spec.get("default_mode")
+    test_spec, mode_spec = recipe_test_mode_spec(recipe, mode)
+
     kref = resolve_kernel(data_dir, args.kernel)
     km = kref.manifest
     arch = _kernel_arch(km)
     preflight_qemu(arch)
-    if args.mode in ("isolcpus", "nohz_full"):
-        cfg = read_kconfig(km)
-        if cfg.get("CONFIG_CPU_ISOLATION") != "y":
-            die(f"{args.kernel} is built without CONFIG_CPU_ISOLATION; "
-                f"{args.mode}= has no effect")
-        if args.mode == "nohz_full" and \
-                cfg.get("CONFIG_NO_HZ_FULL") != "y":
-            die(f"{args.kernel} is built without CONFIG_NO_HZ_FULL; "
-                f"nohz_full= is ignored")
-    label_dir = resolve_build_dir(data_dir, kref, args.label)
-    spl = label_dir / "modules" / "spl.ko"
-    zfs = label_dir / "modules" / "zfs.ko"
-    if not spl.exists() or not zfs.exists():
-        die(f"no built modules at {label_dir / 'modules'}; run build first")
+    cfg = read_kconfig(km)
+    for sym in mode_spec.get("config") or []:
+        if cfg.get(sym) != "y":
+            die(f"{args.kernel} is built without {sym}; "
+                f"{mode}= has no effect")
+    label_dir = resolve_build_dir(data_dir, kref, args.label,
+                                  recipe=recipe)
+    entries = label_module_entries(label_dir, recipe)
+    missing = [e["file"] for e in entries if e.get("path") is None]
+    if not entries or missing:
+        detail = f" (missing: {', '.join(missing)})" if missing else ""
+        die(f"no built modules at {label_dir / 'modules'} for recipe "
+            f"'{recipe['name']}'{detail}; run build first")
     boot_image, image_meta = kernel_boot_image(data_dir, km, arch)
     timeout = effective_qemu_timeout(arch, "test", args.timeout)
 
-    payload = getattr(args, "test_payload", None)
-    build_init(data_dir, arch, payload=payload)
+    payload_src = resolve_test_payload(
+        getattr(args, "test_payload", None), required=True)
+    payload_bin = build_test_payload(data_dir, arch, payload_src)
     extra_modules = getattr(args, "guest_module", None)
     module_root = None
     if extra_modules:
         module_root = ensure_boot_modules(data_dir, km,
                                           extra_modules=extra_modules)
     initramfs = label_dir / "initramfs.cpio.gz"
-    overlays = make_guest_overlays(data_dir, "test", label_dir, arch=arch)
+    overlays = make_guest_overlays(data_dir, "test", label_dir, arch=arch,
+                                   recipe=recipe, payload=payload_bin)
     build_guest_initramfs(data_dir, initramfs,
                           label_dir / "initramfs.stamp", "test",
-                          overlays, module_root=module_root, arch=arch,
-                          payload=payload)
+                          overlays, module_root=module_root, arch=arch)
 
     all_cpus = set(range(args.cpus))
-    if args.mode == "none":
+    if not mode_spec.get("isolate", True):
         isolated = set()
     else:
         if args.isolate:
@@ -15769,16 +17129,11 @@ def cmd_test(args):
         die("expected housekeeping CPU set is empty")
 
     console = qemu_console_for_arch(arch)
-    append = (
-        f"console={console},115200 rdinit=/init panic=-1 "
-        f"loglevel={args.loglevel} hb_mode=test "
-        f"hb_bind={args.bind} hb_expect={format_cpulist(expect)} "
-        f"hb_check={'exact' if args.bind == 0 else 'subset'}"
-    )
-    if args.mode == "isolcpus":
-        append += f" isolcpus={format_cpulist(isolated)}"
-    elif args.mode == "nohz_full":
-        append += f" nohz_full={format_cpulist(isolated)}"
+    items = recipe_test_cmdline_items(
+        recipe, mode, bind, format_cpulist(expect),
+        format_cpulist(isolated), args.cpus, args.loglevel)
+    append = (f"console={console},115200 rdinit=/init panic=-1 "
+              f"loglevel={args.loglevel} " + " ".join(items))
     if args.append:
         append += " " + " ".join(args.append)
 
@@ -15794,9 +17149,9 @@ def cmd_test(args):
     logs = data_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     log_path = logs / (
-        f"{args.kernel}-{args.label}-{args.mode}-bind{args.bind}"
+        f"{args.kernel}-{args.label}-{mode}-bind{bind}"
         f"{qemu_log_suffix(args)}.log")
-    print(f"booting {args.kernel} mode={args.mode} bind={args.bind} "
+    print(f"booting {args.kernel} mode={mode} bind={bind} "
           f"arch={arch} ...", file=sys.stderr)
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout)
@@ -15810,28 +17165,26 @@ def cmd_test(args):
         raise SystemExit(1)
     log_path.write_bytes(raw)
     text = strip_serial_kernel_log(raw.decode("utf-8", "replace"))
-
-    kernel_line = next((l for l in text.splitlines()
-                        if l.startswith("HB_KERNEL ")), "")
-    result_line = next((l for l in text.splitlines()
-                        if l.startswith("HB_RESULT ")), "")
-    threads = [l for l in text.splitlines() if l.startswith("HB_THREAD ")]
-    masks = {}
-    for l in threads:
-        m = re.search(r"\bmask=(\S+)", l)
-        if m:
-            masks[m.group(1)] = masks.get(m.group(1), 0) + 1
+    parsed = parse_recipe_test_output(recipe, text)
+    parse_cfg = test_spec["parse"]
+    kernel_line = parsed["kernel_line"]
+    result_line = parsed["result_line"]
+    threads = parsed["threads"]
+    masks = parsed["masks"]
     masks_str = ", ".join(f"{k}:{v}" for k, v in sorted(masks.items()))
-
-    actual = "PASS" if result_line.startswith("HB_RESULT PASS") else "FAIL"
+    actual = parsed["actual"]
     matched = actual.lower() == args.expect
 
-    print(kernel_line.replace("HB_KERNEL ", "kernel: "))
-    print(f"mode: {args.mode} bind={args.bind} "
+    if kernel_line:
+        print(f"kernel: {kernel_line[len(parse_cfg['kernel_prefix']):]}")
+    else:
+        print("")
+    print(f"mode: {mode} bind={bind} "
           f"isolated={format_cpulist(isolated) or '-'} "
           f"expect={format_cpulist(expect)}")
     print(f"threads: {len(threads)} masks: {masks_str or '-'}")
-    print(result_line or "HB_RESULT missing")
+    print(result_line or parse_cfg.get("result_missing") or
+          (parse_cfg["result_prefix"] + "missing"))
     print(f"expectation: {args.expect.upper()} -> "
           f"{'OK' if matched else 'MISMATCH'}")
     print(f"log: {log_path}")
@@ -15842,6 +17195,66 @@ def cmd_test(args):
     if not matched:
         print(tail(log_path, 40), file=sys.stderr)
         raise SystemExit(1)
+
+
+def cmd_recipe_list(args):
+    names = list_recipe_names()
+    if not names:
+        fail(f"no recipes found under {recipes_root()}")
+    print(f"{'NAME':20} {'BUILD':10} {'MODULES':7} DESCRIPTION")
+    for name in names:
+        recipe = load_recipe(name)
+        kind = recipe["build"]["kind"]
+        nmods = len(recipe.get("modules") or [])
+        print(f"{name:20} {kind:10} {nmods:<7} "
+              f"{recipe.get('description', '')}")
+
+
+def cmd_recipe_validate(args):
+    names = [args.name] if args.name else list_recipe_names()
+    if not names:
+        fail(f"no recipes found under {recipes_root()}")
+    failed = 0
+    for name in names:
+        if _recipe_bad_name(name):
+            print(f"invalid: {name}: invalid recipe name", file=sys.stderr)
+            failed += 1
+            continue
+        rdir = recipes_root() / name
+        manifest = rdir / "recipe.json"
+        if not rdir.is_dir() or rdir.is_symlink():
+            print(f"invalid: {name}: unknown recipe; expected {manifest}",
+                  file=sys.stderr)
+            failed += 1
+            continue
+        if not manifest.is_file():
+            print(f"invalid: {name}: missing {manifest}", file=sys.stderr)
+            failed += 1
+            continue
+        try:
+            data = json.loads(manifest.read_text())
+        except (OSError, ValueError) as e:
+            print(f"invalid: {name}: invalid JSON: {e}", file=sys.stderr)
+            failed += 1
+            continue
+        errors = recipe_errors(data, rdir, expected_name=name)
+        if errors:
+            print(f"invalid: {name}: " + "; ".join(errors),
+                  file=sys.stderr)
+            failed += 1
+            continue
+        digest = recipe_manifest_hash(data, rdir)
+        print(f"valid: {name} (hash {digest[:12]})")
+    if failed:
+        raise SystemExit(1)
+
+
+def add_recipe_option(parser):
+    parser.add_argument(
+        "--recipe", metavar="NAME",
+        help="recipe under recipes/ (default: KERNEL_HARNESS_RECIPE, then "
+             "default_recipe in harness.local.json)")
+
 
 def add_common(parser):
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA,
@@ -15858,7 +17271,7 @@ def add_qemu_options(parser):
 
 def add_payload_option(parser):
     parser.add_argument("--test-payload", metavar="PATH",
-                        help="external guest test payload source (init.c); "
+                        help="external guest test payload source path; "
                              "overrides KERNEL_HARNESS_TEST_PAYLOAD and "
                              "harness.local.json")
 
@@ -15998,13 +17411,25 @@ def main():
                          "DURATION (seconds or s/m/h/d/w suffix, e.g. 7d)")
     pc.set_defaults(func=cmd_clean)
 
-    pb = sub.add_parser("build", help="build modules for a kernel")
+    prec = sub.add_parser(
+        "recipe", help="list or validate drop-in recipes under recipes/")
+    add_common(prec)
+    rsub = prec.add_subparsers(dest="recipe_cmd", required=True)
+    rl = rsub.add_parser("list", help="list available recipes")
+    add_common(rl)
+    rl.set_defaults(func=cmd_recipe_list)
+    rv = rsub.add_parser("validate", help="validate recipe manifests")
+    add_common(rv)
+    rv.add_argument("name", nargs="?", help="recipe name (default: all)")
+    rv.set_defaults(func=cmd_recipe_validate)
+
+    pb = sub.add_parser("build", help="build recipe modules for a kernel")
     add_common(pb)
+    add_recipe_option(pb)
     pb.add_argument("kernel")
     pb.add_argument("--label", default="patched")
-    pb.add_argument("--src", help="OpenZFS git tree (default: cwd OpenZFS "
-                                   "repo, else source_repo in "
-                                   "harness.local.json)")
+    pb.add_argument("--src", help="source tree (default: cwd, then "
+                                   "source_repo in harness.local.json)")
     pb.add_argument("--ref", default="HEAD")
     pb.add_argument("--worktree-diff", action="store_true",
                     help="apply tracked working-tree diff to the exported tree")
@@ -16014,13 +17439,18 @@ def main():
     pb.add_argument("--force", action="store_true")
     pb.set_defaults(func=cmd_build)
 
-    pt = sub.add_parser("test", help="boot kernel in QEMU and check masks")
+    pt = sub.add_parser("test",
+                        help="boot kernel in QEMU and run recipe test")
     add_common(pt)
+    add_recipe_option(pt)
     pt.add_argument("kernel")
     pt.add_argument("--label", default="patched")
-    pt.add_argument("--bind", type=int, choices=(0, 1), default=0)
-    pt.add_argument("--mode", choices=("isolcpus", "nohz_full", "none"),
-                    default="isolcpus")
+    pt.add_argument("--bind", type=int, default=None,
+                    help="bind value passed to the recipe test payload "
+                         "(default: recipe default)")
+    pt.add_argument("--mode", metavar="MODE", default=None,
+                    help="test mode declared by the recipe (default: recipe "
+                         "default mode)")
     pt.add_argument("--cpus", type=int, default=4)
     pt.add_argument("--isolate", help="isolated CPU list (default 2..N-1)")
     pt.add_argument("--memory", type=int, default=1024)
@@ -16038,12 +17468,12 @@ def main():
     pt.set_defaults(func=cmd_test)
 
     pu = sub.add_parser("userland",
-                        help="build/export OpenZFS userland into the cache")
+                        help="build/export recipe userland into the cache")
     add_common(pu)
+    add_recipe_option(pu)
     pu.add_argument("label", nargs="?", default="patched")
-    pu.add_argument("--src", help="OpenZFS git tree (default: cwd OpenZFS "
-                                   "repo, else source_repo in "
-                                   "harness.local.json)")
+    pu.add_argument("--src", help="source tree (default: cwd, then "
+                                   "source_repo in harness.local.json)")
     pu.add_argument("--ref", default="HEAD")
     pu.add_argument("--worktree-diff", action="store_true",
                     help="apply tracked working-tree diff to the exported tree")
@@ -16055,6 +17485,7 @@ def main():
 
     ps = sub.add_parser("shell", help="boot a guest shell (serial or SSH)")
     add_common(ps)
+    add_recipe_option(ps)
     ps.add_argument("kernel")
     ps.add_argument("--label", default="patched")
     ps.add_argument("--userland", help="userland export label to share")
@@ -16079,6 +17510,7 @@ def main():
 
     pr = sub.add_parser("run", help="run a command in a guest and poweroff")
     add_common(pr)
+    add_recipe_option(pr)
     pr.add_argument("kernel")
     pr.add_argument("--cmd", required=True,
                     help="shell command/script to run in the guest")
