@@ -992,8 +992,6 @@ with an explicit deferral error. Its manifest records `arch`, `recipe`
 $K userland patched --worktree-diff
 $K run ubuntu-24.04-ga-amd64-6.8.0-163-generic --label phase8 --userland patched --cmd '
   uname -r
-  insmod /test/spl.ko spl_taskq_thread_bind=0
-  insmod /test/zfs.ko
   . /mnt/host/env.sh
   zpool version
   truncate -s 128M /tmp/disk.img
@@ -1009,9 +1007,11 @@ No per-kernel duplication is needed: host glibc/libs run on guest kernels 5.10+
 on amd64. `zpool`/`zdb` use the loaded `/dev/zfs`; `/etc/zfs` and `/var/run/zfs`
 are created in the guest initramfs from the OpenZFS recipe's `guest_dirs` (an
 absent `/etc/zfs/zpool.cache` only produces a harmless warning for some `zdb`
-invocations). The OpenZFS `run` example above loads modules itself with
-`insmod`; `run`/`shell` also auto-load recipe modules via `/test/modules.conf`
-(when the generic loader runs) so `/proc/modules` already lists them. Sharing
+invocations). The OpenZFS `run` example above relies on the generic recipe
+module loader (`/test/load-modules.sh` reading `/test/modules.conf`), which
+loads `spl.ko` and then `zfs.ko` in recipe order with the declared parameters
+before the command runs; no manual `insmod` is needed (repeating it would report
+`File exists`). Sharing
 an amd64 export with an arm64 guest is rejected with a clear diagnostic (arm64
 userland export is deferred); an explicit `--share <dir>` can still be passed.
 
