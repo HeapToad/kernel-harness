@@ -706,6 +706,27 @@ class ArchTestBase(unittest.TestCase):
             str(obj / "scripts/gendwarfksyms"),
             [str(p) for p in incs])
 
+    def test_implicit_share_skips_mismatched_userland_export(self):
+        mod = self.mod
+        root = self.data / "userland" / "patched" / "root"
+        self.write(root / "lib64" / "ld-linux-x86-64.so.2", "x")
+        args = SimpleNamespace(label="patched", userland=None, share=None)
+        with mock.patch.object(mod, "host_arch", return_value="amd64"):
+            share = mod.resolve_share(
+                args, self.data, arch="arm64", recipe=None)
+        self.assertEqual(share, (self.data / "share").resolve())
+        args = SimpleNamespace(label="patched", userland="patched",
+                               share=None)
+        with mock.patch.object(mod, "host_arch", return_value="amd64"):
+            with self.assertRaises(mod.HarnessError):
+                mod.resolve_share(
+                    args, self.data, arch="arm64", recipe=None)
+        explicit = self.tmp / "customshare"
+        args = SimpleNamespace(label="patched", userland=None,
+                               share=explicit)
+        share = mod.resolve_share(args, self.data, arch="arm64", recipe=None)
+        self.assertEqual(share, explicit.resolve())
+
     def test_qemu_arch_args_devices_console_and_share(self):
         mod = self.mod
         with mock.patch.object(mod, "qemu_firmware_path",

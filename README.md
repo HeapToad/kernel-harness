@@ -1205,8 +1205,12 @@ QEMU/networking details:
   on PCI arches (s390x: `-fsdev local,...` + `virtio-9p-ccw`) mounted at
   `/mnt/host` in `shell`/`cmd` modes. Default share is
   `userland/<label>/root` (legacy recipes) or
-  `userland/<recipe>/<label>/root` (other recipes) if present, else
-  `<data-dir>/share`; override with `--share DIR` or `--userland LABEL`. When guest modules lack `9p` modules,
+  `userland/<recipe>/<label>/root` (other recipes) if present and compatible
+  with the guest architecture, else `<data-dir>/share`; override with
+  `--share DIR` or `--userland LABEL`. An implicit userland export with a
+  different architecture is skipped with a warning (the guest boots with the
+  fallback share); explicitly passing an incompatible `--userland` fails
+  clearly. When guest modules lack `9p` modules,
   the share device is omitted, a warning explains the limitation, and
   `run`/`test`/SSH `shell` continue to work (verified on Alma/Rocky ppc64le/
   s390x where kernel packages omit 9p).
@@ -1305,9 +1309,10 @@ module loader (`/test/load-modules.sh` reading `/test/modules.conf`), which
 loads `spl.ko` and then `zfs.ko` in recipe order with the declared parameters
 before the command runs; no manual `insmod` is needed (repeating it would report
 `File exists`). Sharing
-an amd64 export with a non-amd64 guest is rejected with a clear diagnostic
-(all non-amd64 userland cross-exports are deferred); an explicit `--share
-<dir>` can still be passed.
+an amd64 export with a non-amd64 guest is skipped with a warning unless
+selected explicitly (explicit `--userland` mismatch is rejected; all non-amd64
+userland cross-exports are deferred); an explicit `--share <dir>` can still be
+passed.
 
 ## Cache, refresh, replacement, prune and locking semantics
 

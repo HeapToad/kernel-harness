@@ -17951,16 +17951,24 @@ def resolve_share(args, data_dir, arch="amd64", recipe=None):
         p = Path(share).expanduser().resolve()
         p.mkdir(parents=True, exist_ok=True)
         return p
-    ulabel = getattr(args, "userland", None) or args.label
+    explicit_userland = getattr(args, "userland", None)
+    ulabel = explicit_userland or args.label
     cand = resolve_userland_dir(data_dir, recipe, ulabel) / "root"
     if cand.is_dir():
         export_arch = detect_userland_export_arch(cand)
         if export_arch is not None and export_arch != arch:
-            fail(f"cannot share {export_arch} userland export '{cand}' "
-                 f"with an {arch} guest; {arch} userland export is "
-                 f"deferred (host 'userland' builds are {host_arch()}); "
-                 f"pass --share <dir> to provide an explicit {arch} guest "
-                 f"share, or boot without userland")
+            detail = (
+                f"{export_arch} userland export '{cand}' cannot be shared "
+                f"with an {arch} guest; {arch} userland export is deferred "
+                f"(host 'userland' builds are {host_arch()}); pass "
+                f"--share <dir> to provide an explicit {arch} guest share")
+            if explicit_userland:
+                fail(detail)
+            print(f"warning: skipping implicit {detail}; booting with the "
+                  f"fallback share directory instead", file=sys.stderr)
+            fallback = Path(data_dir) / "share"
+            fallback.mkdir(parents=True, exist_ok=True)
+            return fallback
         if export_arch is None and arch != host_arch():
             print(f"warning: cannot determine architecture of userland "
                   f"export {cand}; {arch} guests need {arch} binaries and "
