@@ -2053,7 +2053,7 @@ def download(url, dst, expected_sha=None, expected_sha512=None, auth=None):
 
 
 def parse_packages_text(text, prefixes=PKG_PREFIXES, extra=EXTRA_PKGS,
-                        include_pattern=None):
+                        include_pattern=None, all_packages=None):
     wanted = (
         "Package", "Version", "Architecture", "Depends", "Pre-Depends",
         "Provides", "Filename", "Size", "SHA256", "SHA512",
@@ -2068,6 +2068,12 @@ def parse_packages_text(text, prefixes=PKG_PREFIXES, extra=EXTRA_PKGS,
                      (include_pattern is not None and
                       include_pattern.match(name))):
             entry = {k: fields[k] for k in wanted if k in fields}
+            if all_packages is not None:
+                bucket = all_packages.setdefault(name, [])
+                version = str(entry.get("Version", ""))
+                if not any(str(old.get("Version", "")) == version
+                           for old in bucket):
+                    bucket.append(entry)
             old = packages.get(name)
             if old is not None:
                 try:
@@ -2089,7 +2095,37 @@ def parse_packages_text(text, prefixes=PKG_PREFIXES, extra=EXTRA_PKGS,
             k, v = line.split(":", 1)
             fields[k.strip()] = v.strip()
     flush()
+    if all_packages is not None:
+        for recs in all_packages.values():
+            try:
+                recs.sort(key=functools.cmp_to_key(
+                    lambda a, b: -dpkg_version_compare(
+                        a.get("Version", ""), b.get("Version", ""))))
+            except (ValueError, HarnessError):
+                recs.sort(key=lambda r: str(r.get("Version", "")),
+                          reverse=True)
     return packages
+
+
+def apt_package_version_candidates(packages, package_versions, name):
+    if isinstance(package_versions, dict):
+        recs = package_versions.get(name)
+        if isinstance(recs, list):
+            out = [r for r in recs if isinstance(r, dict)]
+            if out:
+                return out
+    pkg = (packages or {}).get(name)
+    return [pkg] if isinstance(pkg, dict) else []
+
+
+def module_package_version_error(kernel_id, release, pkg_name, expected,
+                                 available):
+    versions = sorted({str(v) for v in available if v})
+    listed = ", ".join(versions) if versions else "none"
+    rel = release or "unknown"
+    return (f"no matching module package for kernel '{kernel_id}' "
+            f"(release '{rel}'): expected '{pkg_name}' version "
+            f"'{expected}', available: {listed}")
 
 
 def debian_is_excluded_suffix(suffix, arch):
@@ -2836,6 +2872,10 @@ class DebianAdapter(DistroAdapter):
         packages = obj.get("packages")
         if not isinstance(packages, dict):
             fail(f"cached index {path} has no package map")
+        pv = obj.get("package_versions")
+        if not isinstance(pv, dict) or not pv:
+            pv = {name: [pkg] for name, pkg in packages.items()
+                  if isinstance(pkg, dict)}
         meta = {
             "distro": "debian",
             "release": release,
@@ -2852,6 +2892,7 @@ class DebianAdapter(DistroAdapter):
                 "arch": arch,
                 "legacy_cache": True,
             },
+            "package_versions": pv,
         }
         return packages, meta
 
@@ -2916,7 +2957,9 @@ class DebianAdapter(DistroAdapter):
                 text = lzma.decompress(raw).decode("utf-8", "replace")
             except Exception as e:
                 fail(f"cannot decompress {index_url}: {e}")
-            packages = parse_packages_text(text)
+            package_versions = {}
+            packages = parse_packages_text(
+                text, all_packages=package_versions)
             fetched = int(time.time())
             source = {
                 "type": "apt",
@@ -2944,6 +2987,7 @@ class DebianAdapter(DistroAdapter):
                 "suite": suite,
                 "fetched": fetched,
                 "source": source,
+                "package_versions": package_versions,
             }
             meta_dir = cache_meta_dir(
                 data_dir, "debian", release, arch, stream)
@@ -3243,6 +3287,11 @@ class DebianAdapter(DistroAdapter):
         cands.sort(key=functools.cmp_to_key(
             lambda a, b: self.compare_candidate_versions(
                 a["version"], b["version"])))
+        pv = (meta or {}).get("package_versions") if isinstance(
+            meta, dict) else None
+        if isinstance(pv, dict) and pv:
+            for cand in cands:
+                cand["_package_versions"] = pv
         if requested:
             missing = [f for f in requested
                        if not any(c["flavor"] == f for c in cands)]
@@ -3369,10 +3418,33 @@ class DebianAdapter(DistroAdapter):
                 if module_name:
                     break
         module_info = None
-        if module_name and module_name in packages:
-            module_info = make_package_record(
-                module_name, packages[module_name], "modules",
-                REPOS.get(cand["suite"]), downloaded=False)
+        if module_name:
+            available = apt_package_version_candidates(
+                packages, cand.get("_package_versions"), module_name)
+            expected_version = (cand.get("version") or
+                                cand.get("meta_version"))
+            module_pkg = None
+            if expected_version:
+                for candidate_pkg in available:
+                    if str(candidate_pkg.get("Version") or "") == \
+                            str(expected_version):
+                        module_pkg = candidate_pkg
+                        break
+                if module_pkg is None:
+                    fail(module_package_version_error(
+                        cand.get("id"),
+                        cand.get("kernel_release_hint") or
+                        cand.get("suffix"),
+                        module_name, expected_version,
+                        [p.get("Version") for p in available]))
+            else:
+                module_pkg = packages.get(module_name)
+                if module_pkg is None and available:
+                    module_pkg = available[0]
+            if module_pkg is not None:
+                module_info = make_package_record(
+                    module_name, module_pkg, "modules",
+                    REPOS.get(cand["suite"]), downloaded=False)
         return selected, roles, module_info
 
     def module_package_lookup(self, data_dir, km):
@@ -3450,12 +3522,27 @@ class DebianAdapter(DistroAdapter):
                 return None
             name = modules
         release, stream = self.split_suite(suite)
-        try:
-            packages, _meta = self.load_index(
-                data_dir, release, stream, arch)
-        except HarnessError:
-            return None
-        pkg = packages.get(name)
+        packages, meta = self.load_index(data_dir, release, stream, arch)
+        available = apt_package_version_candidates(
+            packages, meta.get("package_versions"), name)
+        expected_version = km.get("version") or km.get("meta_version")
+        pkg = None
+        if expected_version:
+            for candidate_pkg in available:
+                if str(candidate_pkg.get("Version") or "") == \
+                        str(expected_version):
+                    pkg = candidate_pkg
+                    break
+            if pkg is None:
+                fail(module_package_version_error(
+                    km.get("id"),
+                    km.get("kernel_release") or km.get("suffix"),
+                    name, expected_version,
+                    [p.get("Version") for p in available]))
+        else:
+            pkg = packages.get(name)
+            if pkg is None and available:
+                pkg = available[0]
         if pkg is None:
             return None
         return suite, pkg, REPOS[suite]
@@ -4154,9 +4241,14 @@ class UbuntuAdapter(DistroAdapter):
             src = obj.get("source")
             if not isinstance(pkgs, dict) or not isinstance(src, dict):
                 return None
+            pv = obj.get("package_versions")
+            if not isinstance(pv, dict) or not pv:
+                pv = {name: [pkg] for name, pkg in pkgs.items()
+                      if isinstance(pkg, dict)}
             return {
                 "available": bool(src.get("available", True)),
                 "packages": pkgs,
+                "package_versions": pv,
                 "source": src,
             }
 
@@ -4211,9 +4303,10 @@ class UbuntuAdapter(DistroAdapter):
                     "pocket_suffix": pocket_suffix,
                     "pocket_dir": pocket_dir, "fetched": fetched,
                     "source": source, "packages": {},
+                    "package_versions": {},
                 })
                 result = {"available": False, "packages": {},
-                          "source": source}
+                          "package_versions": {}, "source": source}
                 return remember(result)
             metadata_bytes = release_bytes
             metadata_kind = "Release"
@@ -4265,9 +4358,10 @@ class UbuntuAdapter(DistroAdapter):
                 "pocket_suffix": pocket_suffix,
                 "pocket_dir": pocket_dir, "fetched": fetched,
                 "source": source, "packages": {},
+                "package_versions": {},
             })
             result = {"available": False, "packages": {},
-                      "source": source}
+                      "package_versions": {}, "source": source}
             return remember(result)
         ctype, expected, sha256 = verify_apt_index_bytes(
             raw, checksums, rel_path, packages_url)
@@ -4280,9 +4374,11 @@ class UbuntuAdapter(DistroAdapter):
                 text = bz2.decompress(raw).decode("utf-8", "replace")
         except Exception as e:
             fail(f"cannot decompress {packages_url}: {e}")
+        package_versions = {}
         packages = parse_packages_text(
             text, prefixes=UBUNTU_PKG_PREFIXES, extra=UBUNTU_EXTRA_PKGS,
-            include_pattern=UBUNTU_VENDOR_HEADERS_RE)
+            include_pattern=UBUNTU_VENDOR_HEADERS_RE,
+            all_packages=package_versions)
         sig = _verify_ubuntu_release_signature(
             inrelease_bytes, release_bytes, release_gpg_bytes)
         source = {
@@ -4325,8 +4421,10 @@ class UbuntuAdapter(DistroAdapter):
             "pocket_suffix": pocket_suffix,
             "pocket_dir": pocket_dir, "fetched": fetched,
             "source": source, "packages": packages,
+            "package_versions": package_versions,
         })
         result = {"available": True, "packages": packages,
+                  "package_versions": package_versions,
                   "source": source}
         return remember(result)
 
@@ -4363,6 +4461,59 @@ class UbuntuAdapter(DistroAdapter):
                             old[k] = v
         return merged
 
+    @staticmethod
+    def _result_package_versions(result):
+        pv = (result or {}).get("package_versions")
+        if isinstance(pv, dict) and pv:
+            return pv
+        packages = (result or {}).get("packages") or {}
+        return {name: [pkg] for name, pkg in packages.items()
+                if isinstance(pkg, dict)}
+
+    def _aggregate_pocket_versions(self, pocket_results):
+        merged = {}
+        for pocket_label, result in pocket_results:
+            if not result or not result.get("available"):
+                continue
+            for name, recs in self._result_package_versions(result).items():
+                bucket = merged.setdefault(name, [])
+                for rec in recs or []:
+                    if not isinstance(rec, dict):
+                        continue
+                    entry = dict(rec)
+                    pockets = list(entry.get("_pockets") or [pocket_label])
+                    if pocket_label not in pockets:
+                        pockets.append(pocket_label)
+                    entry["_pockets"] = pockets
+                    existing = None
+                    for old in bucket:
+                        if str(old.get("Version") or "") == \
+                                str(entry.get("Version") or ""):
+                            existing = old
+                            break
+                    if existing is None:
+                        bucket.append(entry)
+                        continue
+                    old_pockets = list(existing.get("_pockets") or [])
+                    for pocket in pockets:
+                        if pocket not in old_pockets:
+                            old_pockets.append(pocket)
+                    existing["_pockets"] = old_pockets
+                    for key, value in entry.items():
+                        if key == "_pockets":
+                            continue
+                        if not existing.get(key):
+                            existing[key] = value
+        for recs in merged.values():
+            try:
+                recs.sort(key=functools.cmp_to_key(
+                    lambda a, b: -dpkg_version_compare(
+                        a.get("Version", ""), b.get("Version", ""))))
+            except (ValueError, HarnessError):
+                recs.sort(key=lambda r: str(r.get("Version", "")),
+                          reverse=True)
+        return merged
+
     def load_index(self, data_dir, release, stream, arch, refresh=False):
         data_dir = Path(data_dir)
         arch = self.validate_arch(arch)
@@ -4391,6 +4542,10 @@ class UbuntuAdapter(DistroAdapter):
                       f"without package map", file=sys.stderr)
                 return None
             src = obj.get("source")
+            pv = obj.get("package_versions")
+            if not isinstance(pv, dict) or not pv:
+                pv = {name: [pkg] for name, pkg in packages.items()
+                      if isinstance(pkg, dict)}
             meta = {
                 "distro": "ubuntu",
                 "release": release,
@@ -4401,6 +4556,7 @@ class UbuntuAdapter(DistroAdapter):
                 "suite": suite,
                 "fetched": obj.get("fetched"),
                 "source": src if isinstance(src, dict) else {},
+                "package_versions": pv,
             }
             return packages, meta
 
@@ -4422,6 +4578,8 @@ class UbuntuAdapter(DistroAdapter):
                     required=(pocket_label == "release"))
                 pocket_results.append((pocket_label, res))
             packages = self._aggregate_pockets(pocket_results)
+            package_versions = self._aggregate_pocket_versions(
+                pocket_results)
             indexes = []
             for _pocket_label, res in pocket_results:
                 src = res.get("source") if res else None
@@ -4477,6 +4635,7 @@ class UbuntuAdapter(DistroAdapter):
                 "suite": suite,
                 "fetched": fetched,
                 "source": source,
+                "package_versions": package_versions,
             }
             atomic_write_json(new_file, {
                 "schema": 1, **meta, "packages": packages})
@@ -4664,13 +4823,37 @@ class UbuntuAdapter(DistroAdapter):
                  f"'{headers_name}'")
         return headers_name, headers_pkg, common[0], common[1]
 
+    def _select_module_package(self, name, packages, package_versions,
+                               expected_version, stream, kernel_id,
+                               kernel_release, required=False):
+        versions = apt_package_version_candidates(
+            packages, package_versions, name)
+        versions = [pkg for pkg in versions
+                    if self._pocket_ok(pkg, stream)]
+        if not versions:
+            if required:
+                fail(f"missing Ubuntu modules package '{name}' for "
+                     f"{kernel_id}")
+            return None
+        if expected_version:
+            for pkg in versions:
+                if str(pkg.get("Version") or "") == \
+                        str(expected_version):
+                    return pkg
+            fail(module_package_version_error(
+                kernel_id, kernel_release, name, expected_version,
+                [pkg.get("Version") for pkg in versions]))
+        return versions[0]
+
     def _resolve_modules(self, image_name, image_pkg, meta_pkg,
-                         kernel_release, packages, stream="ga"):
+                         kernel_release, packages, stream="ga",
+                         package_versions=None):
         modules_name = f"linux-modules-{kernel_release}"
-        modules_pkg = packages.get(modules_name)
-        if modules_pkg is not None and \
-                not self._pocket_ok(modules_pkg, stream):
-            modules_pkg = None
+        expected_version = (image_pkg.get("Version") or
+                            (meta_pkg or {}).get("Version"))
+        modules_pkg = self._select_module_package(
+            modules_name, packages, package_versions, expected_version,
+            stream, image_name, kernel_release)
         if modules_pkg is None:
             for src_pkg in (image_pkg, meta_pkg):
                 if not isinstance(src_pkg, dict):
@@ -4691,14 +4874,19 @@ class UbuntuAdapter(DistroAdapter):
                         break
                 if modules_pkg:
                     break
+            if modules_pkg is not None and expected_version and \
+                    str(modules_pkg.get("Version") or "") != \
+                    str(expected_version):
+                fail(module_package_version_error(
+                    image_name, kernel_release, modules_name,
+                    expected_version, [modules_pkg.get("Version")]))
         if modules_pkg is None:
             fail(f"missing Ubuntu modules package '{modules_name}' for "
                  f"{image_name}")
         extra_name = f"linux-modules-extra-{kernel_release}"
-        extra_pkg = packages.get(extra_name)
-        if extra_pkg is not None and \
-                not self._pocket_ok(extra_pkg, stream):
-            extra_pkg = None
+        extra_pkg = self._select_module_package(
+            extra_name, packages, package_versions, expected_version,
+            stream, image_name, kernel_release)
         return (modules_name, modules_pkg,
                 (extra_name, extra_pkg) if extra_pkg is not None else None)
 
@@ -4719,7 +4907,7 @@ class UbuntuAdapter(DistroAdapter):
     def _build_candidate(self, release, stream, arch, series_codename,
                          packages, meta_name, headers_meta_name, flavor,
                          image_name=None, image_pkg=None, meta_pkg=None,
-                         direct_headers=False):
+                         direct_headers=False, package_versions=None):
         if image_name is None:
             spec = UBUNTU_FLAVOR_SPECS.get(flavor, {})
             accept = tuple(spec.get("accept") or
@@ -4757,7 +4945,7 @@ class UbuntuAdapter(DistroAdapter):
                                   direct=direct_headers)
         modules_name, modules_pkg, modules_extra = self._resolve_modules(
             image_name, image_pkg, meta_pkg, kernel_release, packages,
-            stream=stream)
+            stream=stream, package_versions=package_versions)
         base = self._resolve_base(image_pkg, meta_pkg, packages)
         version = image_pkg.get("Version") or \
             (meta_pkg or {}).get("Version") or ""
@@ -4849,7 +5037,8 @@ class UbuntuAdapter(DistroAdapter):
         return seen
 
     def _flavor_candidates(self, release, stream, arch, series_codename,
-                           packages, flavor, explicit=False):
+                           packages, flavor, explicit=False,
+                           package_versions=None):
         names = self._flavor_meta_names(flavor, packages, release, stream)
         if not names:
             return []
@@ -4865,7 +5054,8 @@ class UbuntuAdapter(DistroAdapter):
             try:
                 cand = self._build_candidate(
                     release, stream, arch, series_codename, packages,
-                    meta_name, headers_meta, flavor)
+                    meta_name, headers_meta, flavor,
+                    package_versions=package_versions)
             except HarnessError as e:
                 last_error = e
                 if stream == "backports" and flavor == DEFAULT_FLAVOR:
@@ -4902,13 +5092,15 @@ class UbuntuAdapter(DistroAdapter):
             flavor_list = list(UBUNTU_FLAVORS)
         else:
             flavor_list = requested
+        package_versions = meta.get("package_versions")
         candidates = []
         failures = []
         for flavor in flavor_list:
             try:
                 cands = self._flavor_candidates(
                     release, stream, arch, series_codename, packages,
-                    flavor, explicit=bool(requested))
+                    flavor, explicit=bool(requested),
+                    package_versions=package_versions)
             except HarnessError as e:
                 failures.append((flavor, str(e)))
                 continue
@@ -4960,6 +5152,9 @@ class UbuntuAdapter(DistroAdapter):
             candidates.sort(key=functools.cmp_to_key(
                 lambda a, b: self.compare_candidate_versions(
                     a["version"], b["version"])))
+        if isinstance(package_versions, dict) and package_versions:
+            for cand in candidates:
+                cand["_package_versions"] = package_versions
         return candidates
 
     def resolve_pinned_candidate(self, suite, packages, arch, meta,
@@ -4993,14 +5188,18 @@ class UbuntuAdapter(DistroAdapter):
         headers_pkg = packages.get(headers_name)
         if headers_pkg is None or not self._pocket_ok(headers_pkg, stream):
             return None
+        package_versions = (meta or {}).get("package_versions")
         try:
             cand = self._build_candidate(
                 release, stream, arch, (meta or {}).get("series"),
                 packages, None, None, flavor,
                 image_name=image_name, image_pkg=image_pkg,
-                meta_pkg=None, direct_headers=True)
+                meta_pkg=None, direct_headers=True,
+                package_versions=package_versions)
         except HarnessError:
             return None
+        if isinstance(package_versions, dict) and package_versions:
+            cand["_package_versions"] = package_versions
         return cand
 
     def resolve_packages(self, cand, packages):
@@ -5037,7 +5236,14 @@ class UbuntuAdapter(DistroAdapter):
             add(base_name, packages[base_name], "base")
         repo_base = self.repo_base(cand["arch"])
         modules_name = cand["modules_pkg"]
-        modules_pkg = packages.get(modules_name)
+        expected_version = cand.get("version") or cand.get("meta_version")
+        package_versions = cand.get("_package_versions")
+        stream = cand.get("stream") or "ga"
+        kernel_release = (cand.get("kernel_release_hint") or
+                          cand.get("suffix"))
+        modules_pkg = self._select_module_package(
+            modules_name, packages, package_versions, expected_version,
+            stream, cand["id"], kernel_release)
         if modules_pkg is None:
             fail(f"missing Ubuntu modules package '{modules_name}' for "
                  f"{cand['id']}")
@@ -5056,9 +5262,13 @@ class UbuntuAdapter(DistroAdapter):
 
         module_records = [module_record(modules_name, modules_pkg, "modules")]
         extra_name = cand.get("modules_extra_pkg")
-        if extra_name and extra_name in packages:
-            module_records.append(module_record(
-                extra_name, packages[extra_name], "modules_extra"))
+        if extra_name:
+            extra_pkg = self._select_module_package(
+                extra_name, packages, package_versions, expected_version,
+                stream, cand["id"], kernel_release)
+            if extra_pkg is not None:
+                module_records.append(module_record(
+                    extra_name, extra_pkg, "modules_extra"))
         module_info = {
             "primary": module_records[0],
             "extra": (module_records[1]
@@ -5082,31 +5292,77 @@ class UbuntuAdapter(DistroAdapter):
                             rec.get("role") == "modules":
                         module_meta = rec
                         break
-        if not isinstance(module_meta, dict) or \
-                not module_meta.get("filename"):
+        expected_version = km.get("version") or km.get("meta_version")
+        if isinstance(module_meta, dict) and \
+                module_meta.get("filename") and \
+                (not expected_version or
+                 str(module_meta.get("version") or "") ==
+                 str(expected_version)):
+            pkg = {
+                "Package": module_meta.get("name") or "linux-modules",
+                "Version": module_meta.get("version"),
+                "Architecture": module_meta.get("architecture"),
+                "Filename": module_meta.get("filename"),
+                "Size": module_meta.get("size"),
+            }
+            ctype = module_meta.get("checksum_type")
+            cval = module_meta.get("checksum")
+            sha256 = module_meta.get("sha256")
+            if ctype == "sha256" and cval:
+                pkg["SHA256"] = cval
+            elif sha256:
+                pkg["SHA256"] = sha256
+            if ctype == "sha512" and cval:
+                pkg["SHA512"] = cval
+            repo_base = (module_meta.get("repository") or
+                         source.get("repository"))
+            if not repo_base:
+                return None
+            suite = (module_meta.get("suite") or km.get("suite") or
+                     f"ubuntu-{km.get('release')}")
+            return suite, pkg, repo_base
+        return self._module_package_index_lookup(data_dir, km)
+
+    def _module_package_index_lookup(self, data_dir, km):
+        release = km.get("release")
+        stream = km.get("stream") or "ga"
+        arch = canonical_arch(km.get("arch") or "amd64")
+        kernel_release = km.get("kernel_release") or km.get("suffix")
+        if not release or not kernel_release:
             return None
-        pkg = {
-            "Package": module_meta.get("name") or "linux-modules",
-            "Version": module_meta.get("version"),
-            "Architecture": module_meta.get("architecture"),
-            "Filename": module_meta.get("filename"),
-            "Size": module_meta.get("size"),
-        }
-        ctype = module_meta.get("checksum_type")
-        cval = module_meta.get("checksum")
-        sha256 = module_meta.get("sha256")
-        if ctype == "sha256" and cval:
-            pkg["SHA256"] = cval
-        elif sha256:
-            pkg["SHA256"] = sha256
-        if ctype == "sha512" and cval:
-            pkg["SHA512"] = cval
-        repo_base = (module_meta.get("repository") or
-                     source.get("repository"))
+        packages, meta = self.load_index(data_dir, release, stream, arch)
+        name = f"linux-modules-{kernel_release}"
+        expected_version = km.get("version") or km.get("meta_version")
+        versions = apt_package_version_candidates(
+            packages, meta.get("package_versions"), name)
+        versions = [pkg for pkg in versions
+                    if self._pocket_ok(pkg, stream)]
+        if not versions:
+            if expected_version:
+                fail(module_package_version_error(
+                    km.get("id"), kernel_release, name,
+                    expected_version, []))
+            return None
+        pkg = None
+        if expected_version:
+            for candidate_pkg in versions:
+                if str(candidate_pkg.get("Version") or "") == \
+                        str(expected_version):
+                    pkg = candidate_pkg
+                    break
+            if pkg is None:
+                fail(module_package_version_error(
+                    km.get("id"), kernel_release, name,
+                    expected_version,
+                    [p.get("Version") for p in versions]))
+        else:
+            pkg = versions[0]
+        source = meta.get("source") if isinstance(meta, dict) else {}
+        repo_base = (source.get("repository")
+                     if isinstance(source, dict) else None)
         if not repo_base:
-            return None
-        suite = (module_meta.get("suite") or km.get("suite") or
-                 f"ubuntu-{km.get('release')}")
+            repo_base = self.repo_base(arch)
+        suite = km.get("suite") or f"{release}-{stream}"
         return suite, pkg, repo_base
 
     @staticmethod
@@ -16549,6 +16805,72 @@ def collect_module_package_records(km):
     return records
 
 
+def kernel_expected_module_version(km):
+    value = km.get("version") or km.get("meta_version")
+    return str(value) if value else None
+
+
+def _module_record_version_values(rec):
+    values = []
+    for key in ("version", "evr"):
+        value = rec.get(key)
+        if value:
+            text = str(value)
+            if text not in values:
+                values.append(text)
+            if ":" in text:
+                stripped = text.split(":", 1)[1]
+                if stripped not in values:
+                    values.append(stripped)
+    return values
+
+
+def module_record_matches_version(rec, expected_version):
+    if not expected_version:
+        return True
+    return str(expected_version) in _module_record_version_values(rec)
+
+
+def _module_record_checksums_match(actual, expected):
+    for key in ("checksum", "sha256"):
+        want = expected.get(key)
+        got = actual.get(key)
+        if want and got and str(want).lower() != str(got).lower():
+            return False
+    return True
+
+
+def _boot_module_sources_match_kernel(info, km):
+    expected_records = collect_module_package_records(km)
+    expected_by_name = {
+        rec["name"]: rec for rec in expected_records
+        if isinstance(rec, dict) and rec.get("name")
+    }
+    sources = info.get("source_packages")
+    if sources is None:
+        sources = []
+    if not isinstance(sources, list):
+        return False
+    kernel_version = kernel_expected_module_version(km)
+    for source_pkg in sources:
+        if not isinstance(source_pkg, dict) or not source_pkg.get("name"):
+            return False
+        expected = expected_by_name.get(source_pkg.get("name"))
+        if expected is None:
+            return False
+        expected_version = (expected.get("version") or
+                            expected.get("evr"))
+        if not module_record_matches_version(source_pkg,
+                                             expected_version):
+            return False
+        if kernel_version and not module_record_matches_version(
+                source_pkg, kernel_version):
+            return False
+        if not _module_record_checksums_match(source_pkg, expected):
+            return False
+    return True
+
+
 def _module_record_sort_key(rec):
     role = str(rec.get("role") or "").lower()
     if role == "modules_core":
@@ -16592,10 +16914,7 @@ def legacy_module_lookup_record(data_dir, km):
     adapter = ADAPTERS.get(km.get("distro") or "debian")
     if adapter is None:
         return None
-    try:
-        lookup = adapter.module_package_lookup(data_dir, km)
-    except HarnessError:
-        return None
+    lookup = adapter.module_package_lookup(data_dir, km)
     if not lookup:
         return None
     try:
@@ -16690,6 +17009,19 @@ def boot_module_cache_reusable(cache_root, manifest, km, arch, requested):
                 cache_root / "lib/modules" / str(release) /
                 "modules.dep").is_file():
             return False
+        if release and km.get("kernel_release") and \
+                str(release) != str(km.get("kernel_release")):
+            return False
+        recorded_version = info.get("kernel_version")
+        if recorded_version is not None and km.get("version") is not None \
+                and str(recorded_version) != str(km.get("version")):
+            return False
+        recorded_canonical = info.get("kernel_canonical_id")
+        if recorded_canonical and km.get("canonical_id") and \
+                recorded_canonical != km.get("canonical_id"):
+            return False
+        if not _boot_module_sources_match_kernel(info, km):
+            return False
         return True
     return False
 
@@ -16783,11 +17115,42 @@ def ensure_boot_modules(data_dir, km, extra_modules=None,
                 if name not in needed and name not in builtin_set)
             source = "local"
         else:
+            expected_version = kernel_expected_module_version(km)
             all_records = sorted(collect_module_package_records(km),
                                  key=_module_record_sort_key)
+            if all_records and expected_version:
+                bad = [rec for rec in all_records
+                       if not module_record_matches_version(
+                           rec, expected_version)]
+                if bad:
+                    legacy = legacy_module_lookup_record(data_dir, km)
+                    if legacy is not None and \
+                            module_record_matches_version(
+                                legacy, expected_version):
+                        all_records = [legacy]
+                    else:
+                        available = ", ".join(sorted({
+                            f"{rec.get('name')} "
+                            f"{rec.get('version') or rec.get('evr')}"
+                            for rec in all_records}))
+                        fail(
+                            f"module package metadata for kernel "
+                            f"'{km.get('id')}' (release "
+                            f"'{km.get('kernel_release') or km.get('suffix')}"
+                            f"') does not match kernel package version "
+                            f"'{expected_version}': {available}")
             if not all_records:
                 legacy = legacy_module_lookup_record(data_dir, km)
                 if legacy is not None:
+                    if expected_version and \
+                            not module_record_matches_version(
+                                legacy, expected_version):
+                        fail(
+                            f"module package metadata for kernel "
+                            f"'{km.get('id')}' (release "
+                            f"'{km.get('kernel_release') or km.get('suffix')}"
+                            f"') does not match kernel package version "
+                            f"'{expected_version}'")
                     all_records = [legacy]
             if not all_records:
                 print(f"warning: {km['id']} has no local or packaged "
@@ -16998,6 +17361,9 @@ def ensure_boot_modules(data_dir, km, extra_modules=None,
             "format": 3,
             "schema": 1,
             "kernel": km["id"],
+            "kernel_canonical_id": km.get("canonical_id"),
+            "kernel_identity": km.get("identity"),
+            "kernel_version": km.get("version"),
             "arch": arch,
             "release": str(release),
             "source": source,

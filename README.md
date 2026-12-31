@@ -1246,11 +1246,23 @@ Closure behavior:
   are parsed; a transitive `modules.dep` is generated for busybox `modprobe`.
 - Built-in or absent modules are warned about and skipped; missing requested
   modules and archive path traversal are reported clearly.
-- Boot cache manifests record format 3 (arch, kernel, release, sources,
-  source packages, requested/requested_missing modules, modules, dependencies,
-  builtin/missing modules, `9p_available`/`9p_missing`). Existing Debian format-2
-  caches remain reusable for the default module set; cache reuse validates the
-  requested set, arch, kernel, and `modules.dep`.
+- Module package versions must match the installed kernel extraction's
+  package version/EVR: Debian split-package module packages (`linux-modules-*`)
+  are resolved to the kernel package version (including older versions retained
+  in the cached index), Ubuntu `linux-modules-*`/`linux-modules-extra-*` must
+  match the image package version, and Fedora/RHEL-family module packages are
+  selected by exact kernel-core EVR. If only a mismatched version is available,
+  boot-module resolution fails with the kernel ID/release, expected module
+  package/version and available versions instead of packing mismatched modules.
+- Boot cache manifests record format 3 (arch, kernel, `kernel_version`,
+  `kernel_canonical_id`, `kernel_identity`, release, sources, source packages,
+  requested/requested_missing modules, modules, dependencies, builtin/missing
+  modules, `9p_available`/`9p_missing`). Existing Debian format-2 caches remain
+  reusable for the default module set; format-3 cache reuse validates the
+  requested set, arch, kernel identity/package version, recorded source package
+  names/versions/checksums against the current kernel manifest, and
+  `modules.dep`. A stale boot-module cache is rebuilt, or fails clearly when no
+  matching module package is available.
 - RHEL-family 8/9/10 packages inspected do not ship `9p`/`9pnet`/`9pnet_virtio`;
   the harness records them missing and warns that `/mnt/host` is unavailable.
   `test` needs no share, `run` embeds the command in the initramfs, and `shell`
@@ -1332,7 +1344,9 @@ passed.
   `already fetched: <dir>` and performs no download, extraction or inode change.
   Explicit `--id` reuse works offline; legacy Debian physical directories and
   custom kernels participate. Same version with changed package checksums is
-  not falsely reused and triggers replacement.
+  not falsely reused and triggers replacement. Boot-module caches similarly
+  validate their recorded source package versions against the current kernel
+  manifest and are rebuilt when stale.
 - **Atomic replacement:** newer version downloads/verifies packages into temp
   staging, extracts into a temporary tree on the same filesystem, normalizes and
   validates all artifacts, writes the manifest, and installs atomically under
@@ -1426,7 +1440,8 @@ include:
   `kernel_release`; recipe userland manifests record `identity: null` and
   `flavor: null` (kernel-independent) alongside recipe metadata.
 - **Boot modules:** separate `kernels/<id>/boot-modules/manifest.json` with
-  format 2 (legacy Debian) or format 3 (current: arch, kernel, release, source
+  format 2 (legacy Debian) or format 3 (current: arch, kernel,
+  `kernel_version`/`kernel_canonical_id`/`kernel_identity`, release, source
   packages, requested/requested_missing modules, modules, dependencies,
   builtin/missing modules, `9p_available`/`9p_missing`), alongside
   `lib/modules/<release>/` and generated `modules.dep`.
